@@ -1,0 +1,619 @@
+#include "kernel/memory.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <vector>
+
+#include "core/log.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
+
+namespace mem {
+
+static uint8_t* g_base = nullptr;
+static std::recursive_mutex g_lock;
+
+uint8_t* Base() { return g_base; }
+
+// a guest read that reports failure instead of faulting, so diagnostics
+// can poke at addresses a crash blames without becoming the crash
+bool ReadSafe(uint32_t va, void* out, size_t n) {
+    if (!g_base) return false;
+#ifdef _WIN32
+    std::memcpy(out, g_base + va, n);
+    return true;
+#else
+    iovec local{out, n};
+    iovec remote{reinterpret_cast<void*>(g_base + va), n};
+    return ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) == ssize_t(n);
+#endif
+}
+
+// whether the host page behind a guest address is mapped at all;
+// mincore answers without touching the page, so this cannot fault
+bool PageMapped(uint32_t va) {
+    if (!g_base) return false;
+#ifdef _WIN32
+    return true;
+#else
+    unsigned char vec = 0;
+    auto* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(g_base + (va & ~(kPage - 1))));
+    return ::mincore(page, kPage, &vec) == 0;
+#endif
+}
+
+// physical memory shows at 0x08000000 (the low mirror the memory
+// controller repeats every 64 MB), at 0x80000000 and again at
+// 0xF0000000 (write combined view). The low mirror matters: the
+// title stores list links in that form (a node at guest 0x088EEF90
+// is physical 0x008EEF90), and without the mapping every walk over
+// such a list faults on a pointer the hardware resolves fine.
+static bool InPhysical(uint32_t va) {
+    return (va >= kMirrorBase && va < kMirrorBase + kPhysicalSize) ||
+           (va >= kContiguousBase && va < kContiguousBase + kPhysicalSize) ||
+           (va >= kWriteCombineBase && va < kWriteCombineBase + kPhysicalSize);
+}
+
+bool Init() {
+    const uint64_t size = 1ull << 32;
+#ifdef _WIN32
+    HANDLE ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kPhysicalSize, nullptr);
+    // a fixed base keeps crash dumps comparable between runs
+    for (uint64_t hint : {0x100000000ull, 0x200000000ull, 0x300000000ull, 0ull}) {
+        uint8_t* b = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), size, MEM_RESERVE, PAGE_NOACCESS));
+        if (!b) continue;
+        VirtualFree(b, 0, MEM_RELEASE);
+        // reserve around the physical windows, then map the same memory into all of them
+        const uint64_t cuts[][2] = {{0, kMirrorBase},
+                                    {kMirrorBase + kPhysicalSize, kContiguousBase},
+                                    {kContiguousBase + kPhysicalSize, kWriteCombineBase},
+                                    {kWriteCombineBase + kPhysicalSize, size}};
+        bool ok = ram != nullptr;
+        for (auto& c : cuts)
+            ok = ok && VirtualAlloc(b + c[0], size_t(c[1] - c[0]), MEM_RESERVE, PAGE_NOACCESS) == b + c[0];
+        ok = ok && MapViewOfFileEx(ram, FILE_MAP_ALL_ACCESS, 0, 0, kPhysicalSize, b + kMirrorBase) == b + kMirrorBase;
+        ok = ok && MapViewOfFileEx(ram, FILE_MAP_ALL_ACCESS, 0, 0, kPhysicalSize, b + kContiguousBase) == b + kContiguousBase;
+        ok = ok && MapViewOfFileEx(ram, FILE_MAP_ALL_ACCESS, 0, 0, kPhysicalSize, b + kWriteCombineBase) == b + kWriteCombineBase;
+        if (ok) {
+            g_base = b;
+            break;
+        }
+        for (auto& c : cuts) VirtualFree(b + c[0], 0, MEM_RELEASE);
+        UnmapViewOfFile(b + kMirrorBase);
+        UnmapViewOfFile(b + kContiguousBase);
+        UnmapViewOfFile(b + kWriteCombineBase);
+    }
+#else
+    void* p = mmap(reinterpret_cast<void*>(0x100000000ull), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+    int fd = g_base ? memfd_create("ram", 0) : -1;
+    if (fd < 0 || ftruncate(fd, kPhysicalSize) ||
+        mmap(g_base + kMirrorBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        mmap(g_base + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        mmap(g_base + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+        g_base = nullptr;
+#endif
+    if (!g_base) {
+        LOGE("memory: could not reserve the 4 GB guest space");
+        return false;
+    }
+    LOGI("memory: guest space at %p", static_cast<void*>(g_base));
+#ifndef _WIN32
+    // Section 283: on the console the first page of memory is
+    // mapped, and the game leans on that. Its menu code regularly
+    // sets properties on elements that are already gone; the
+    // lookup fails, the caller reads the vtable off the null
+    // object anyway and calls through it - and on hardware that
+    // call lands in low memory, does nothing useful, and the game
+    // walks away. Here the page was PROT_NONE, so the same call
+    // killed the process (the SetScreenElementProps crash that
+    // survived five guard revisions, sections 273-282: the guard
+    // kept meeting shapes it could not see coming). So the page
+    // is mapped for real and the call gets a landing pad: the
+    // value at address 0 points at a fake vtable inside the page,
+    // and the vtable's slot 1 - the slot that call uses - points
+    // at a stock function whose whole body is a bare ret 4. A
+    // call on a dead element now returns at once and changes
+    // nothing, exactly the outcome the console produces.
+    // Section 293: the mapped span is the first megabyte, not the
+    // first page. A beta-1.93 session died during a level load on
+    // a table write through address 0x1000 - the same kind of
+    // small bogus address, one page past the pad (sub_000F6CB0
+    // walking a table whose output pointer came up as a small
+    // integer). On the console that write lands in RAM and the
+    // load walks away; here it faulted. A megabyte of headroom
+    // covers the small-offset shapes with room to spare, and the
+    // pages only fault in if something actually touches them.
+    if (mmap(g_base, 0x100000, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED) {
+        auto* page = reinterpret_cast<uint32_t*>(g_base);
+        page[0] = 0x40;  // [0] -> the fake vtable at 0x40
+        // Section 329: every slot of the fake vtable is the bare
+        // ret, not just slot 1. The dead calls kept arriving at
+        // slot 0x10 (the direct join's sessions, betas 1.106 to
+        // 1.108: call [edx+0x10] with edx = 0x40, the target read
+        // as zero, the indirect call trapped) - a vtable full of
+        // rets answers any slot the next shape picks.
+        for (uint32_t off = 0x40; off < 0x1000; off += 4)
+            page[off / 4] = 0xFFFFF000;  // dead-call sentinel, dispatch answers ret
+        LOGI("memory: low pages mapped, dead calls land on a ret");
+    } else {
+        LOGE("memory: could not map the low pages");
+    }
+    // Section 342: the same landing, for the whole guest space.
+    // The value-as-pointer crashes kept moving to whichever
+    // span was still unmapped - a struct walk read a name
+    // checksum as a link and died at 0x90909094 (betas 1.109
+    // and 1.112, through the list splice), a walk read a float
+    // as a link and died at 0x43B18000 (section 285) and again
+    // at 0x42FBE814 (beta-1.114, inside the element lookup
+    // under SetScreenElementProps). Every one of those walks
+    // tests its link for zero and stops; what it needs is for
+    // the read to come back zero instead of faulting. So the
+    // spans between the real windows are mapped writable as
+    // anonymous zero pages: untouched spans cost no memory
+    // (they read as the shared zero page until something
+    // writes), a wild read returns zero and the walk ends,
+    // and a wild write lands in a page nobody reads. The
+    // guest's own allocations still replace these pages with
+    // MAP_FIXED as they always have.
+    {
+        const uint64_t gaps[][2] = {
+            {0x100000ull, kMirrorBase},
+            {kMirrorBase + kPhysicalSize, kContiguousBase},
+            {kContiguousBase + kPhysicalSize, kWriteCombineBase},
+            {kWriteCombineBase + kPhysicalSize, 0x100000000ull},
+        };
+        bool soft = true;
+        for (const auto& g : gaps) {
+            if (mmap(g_base + g[0], g[1] - g[0], PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
+                     -1, 0) == MAP_FAILED)
+                soft = false;
+        }
+        if (soft)
+            LOGI("memory: the whole guest space lands softly");
+        else
+            LOGE("memory: could not soften the guest space");
+    }
+    // section 169 diagnostic: prove the low mirror view works before any
+    // game code runs - write a pattern through the contiguous view and
+    // read it back through the mirror, without ever touching the mirror
+    // page directly. Three builds blamed this window for the binding
+    // crash; this line settles whether the mapping itself is sound.
+    {
+        const uint32_t off = 0x8EEF90, pat = 0xC0FFEE11;
+        *reinterpret_cast<volatile uint32_t*>(g_base + kContiguousBase + off) = pat;
+        uint32_t via_mirror = 0;
+        bool read = ReadSafe(kMirrorBase + off, &via_mirror, 4);
+        LOGI("memory: mirror self-test: page mapped %d, safe read %d, value %08X (want %08X)",
+             PageMapped(kMirrorBase + off) ? 1 : 0, read ? 1 : 0, via_mirror, pat);
+    }
+#endif
+    return true;
+}
+
+// page commit map, one byte per 4 KB page
+static std::vector<uint8_t> g_committed(0x100000, 0);
+
+// The parts of [va, end) that lie outside every physical window. The
+// physical windows are mapped once at Init and stay mapped for the whole
+// session: the title's virtual reservations overlap them (its user space
+// contains the mirror window), and a commit or decommit whose range merely
+// STARTS outside a window but SPANS it must never touch the window's
+// pages. Section 164 mapped the low mirror and the binding crash survived
+// it, because a whole-reservation decommit starting below 0x08000000
+// still ran mprotect(PROT_NONE) and MADV_DONTNEED across the mirror -
+// the pages were mapped at boot and unmapped again by the first big
+// reservation the title released.
+static std::vector<std::pair<uint32_t, uint64_t>> OutsidePhysical(uint32_t va, uint64_t end) {
+    const uint64_t wins[3][2] = {{kMirrorBase, uint64_t(kMirrorBase) + kPhysicalSize},
+                                 {kContiguousBase, uint64_t(kContiguousBase) + kPhysicalSize},
+                                 {kWriteCombineBase, uint64_t(kWriteCombineBase) + kPhysicalSize}};
+    std::vector<std::pair<uint32_t, uint64_t>> out;
+    uint64_t cur = va;
+    for (auto& w : wins) {
+        if (cur < w[0]) out.push_back({uint32_t(cur), std::min(end, w[0])});
+        cur = std::max(cur, w[1]);
+        if (cur >= end) return out;
+    }
+    if (cur < end) out.push_back({uint32_t(cur), end});
+    return out;
+}
+
+static bool SpansPhysical(uint32_t va, uint64_t end) {
+    return uint64_t(va) < uint64_t(kMirrorBase) + kPhysicalSize && end > kMirrorBase ||
+           uint64_t(va) < uint64_t(kContiguousBase) + kPhysicalSize && end > kContiguousBase ||
+           uint64_t(va) < uint64_t(kWriteCombineBase) + kPhysicalSize && end > kWriteCombineBase;
+}
+
+bool Commit(uint32_t va, uint32_t size) {
+    if (!size) return true;
+    uint32_t first = va & ~(kPage - 1);
+    uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    static int clip_log = 20;
+    if (SpansPhysical(first, end) && clip_log > 0) {
+        clip_log--;
+        LOGI("memory: commit %08X+%llX clipped around a physical window", first,
+             (unsigned long long)(end - first));
+    }
+    for (auto& [s, e] : OutsidePhysical(first, end)) {
+#ifdef _WIN32
+        if (!VirtualAlloc(g_base + s, size_t(e - s), MEM_COMMIT, PAGE_READWRITE)) {
+            LOGE("memory: commit %08X+%llX failed", s, (unsigned long long)(e - s));
+            return false;
+        }
+#else
+        if (mprotect(g_base + s, size_t(e - s), PROT_READ | PROT_WRITE)) {
+            LOGE("memory: commit %08X+%llX failed", s, (unsigned long long)(e - s));
+            return false;
+        }
+#endif
+        for (uint64_t p = s; p < e; p += kPage) g_committed[size_t(p >> 12)] = 1;
+    }
+    return true;
+}
+
+void Decommit(uint32_t va, uint32_t size) {
+    if (!size) return;
+    uint32_t first = va & ~(kPage - 1);
+    uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    static int clip_log = 20;
+    if (SpansPhysical(first, end) && clip_log > 0) {
+        clip_log--;
+        LOGI("memory: decommit %08X+%llX clipped around a physical window", first,
+             (unsigned long long)(end - first));
+    }
+    for (auto& [s, e] : OutsidePhysical(first, end)) {
+#ifdef _WIN32
+        VirtualFree(g_base + s, size_t(e - s), MEM_DECOMMIT);
+#else
+        madvise(g_base + s, size_t(e - s), MADV_DONTNEED);
+        mprotect(g_base + s, size_t(e - s), PROT_NONE);
+#endif
+        for (uint64_t p = s; p < e; p += kPage) g_committed[size_t(p >> 12)] = 0;
+    }
+}
+
+bool IsCommitted(uint32_t va) { return InPhysical(va) || g_committed[va >> 12] != 0; }
+
+// first fit allocator over a guest range
+class Ranges {
+public:
+    void Init(uint32_t start, uint32_t size) { free_[start] = size; }
+
+    void Remove(uint32_t start, uint32_t size) {
+        // carve a fixed range out of the free list
+        for (auto it = free_.begin(); it != free_.end(); ++it) {
+            uint32_t fs = it->first, fz = it->second;
+            if (start >= fs && uint64_t(start) + size <= uint64_t(fs) + fz) {
+                free_.erase(it);
+                if (start > fs) free_[fs] = start - fs;
+                if (uint64_t(start) + size < uint64_t(fs) + fz) free_[start + size] = uint32_t(uint64_t(fs) + fz - start - size);
+                return;
+            }
+        }
+    }
+
+    uint32_t Alloc(uint32_t size, uint32_t align, uint32_t lo, uint32_t hi, bool top_down) {
+        if (!align) align = 1;
+        if (top_down) {
+            for (auto it = free_.rbegin(); it != free_.rend(); ++it) {
+                uint64_t fs = it->first, fe = fs + it->second;
+                uint64_t e = std::min<uint64_t>(fe, uint64_t(hi) + 1);
+                if (e < size) continue;
+                uint64_t a = (e - size) & ~uint64_t(align - 1);
+                if (a < fs || a < lo) continue;
+                Take(uint32_t(a), size);
+                return uint32_t(a);
+            }
+            return 0;
+        }
+        for (auto& [fs, fz] : free_) {
+            uint64_t a = std::max<uint64_t>(fs, lo);
+            a = (a + align - 1) & ~uint64_t(align - 1);
+            if (a + size <= uint64_t(fs) + fz && a + size - 1 <= hi) {
+                Take(uint32_t(a), size);
+                return uint32_t(a);
+            }
+        }
+        return 0;
+    }
+
+    bool IsFree(uint32_t start, uint32_t size) const {
+        auto it = free_.upper_bound(start);
+        if (it == free_.begin()) return false;
+        --it;
+        return uint64_t(start) + size <= uint64_t(it->first) + it->second;
+    }
+
+    bool Free(uint32_t a, uint32_t* size_out = nullptr) {
+        auto it = used_.find(a);
+        if (it == used_.end()) return false;
+        uint32_t size = it->second;
+        used_.erase(it);
+        if (size_out) *size_out = size;
+        Release(a, size);
+        return true;
+    }
+
+    void Release(uint32_t a, uint32_t size) {
+        auto n = free_.emplace(a, size).first;
+        auto next = std::next(n);
+        if (next != free_.end() && n->first + n->second == next->first) {
+            n->second += next->second;
+            free_.erase(next);
+        }
+        if (n != free_.begin()) {
+            auto prev = std::prev(n);
+            if (prev->first + prev->second == n->first) {
+                prev->second += n->second;
+                free_.erase(n);
+            }
+        }
+    }
+
+    void Forget(uint32_t a) { used_.erase(a); }
+
+    uint32_t SizeOf(uint32_t a) const {
+        auto it = used_.find(a);
+        return it == used_.end() ? 0 : it->second;
+    }
+
+    uint64_t Used() const {
+        uint64_t n = 0;
+        for (auto& u : used_) n += u.second;
+        return n;
+    }
+
+private:
+    void Take(uint32_t a, uint32_t size) {
+        Remove(a, size);
+        used_[a] = size;
+    }
+    std::map<uint32_t, uint32_t> free_;
+    std::map<uint32_t, uint32_t> used_;
+};
+
+static Ranges g_contig, g_system, g_stacks;
+static std::map<uint32_t, uint32_t> g_stack_tops;
+static bool g_ranges_ready = false;
+
+struct Reservation {
+    uint32_t size;
+    uint32_t protect;
+    std::vector<uint8_t> commit;  // per page
+};
+static std::map<uint32_t, Reservation> g_reserved;
+static Ranges g_user;
+
+static void EnsureRanges() {
+    if (g_ranges_ready) return;
+    g_ranges_ready = true;
+    g_contig.Init(kContiguousBase + kKernelDataSize, kPhysicalSize - kKernelDataSize);
+    g_system.Init(kSystemBase, kSystemSize);
+    g_stacks.Init(kStackBase, kStackSize);
+    g_user.Init(kUserLow, kUserHigh - kUserLow);
+    Commit(kKernelDataBase, kKernelDataSize);
+}
+
+void ReserveImage(uint32_t base, uint32_t size) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    uint32_t b = base & ~0xFFFFu;
+    uint32_t e = (base + size + 0xFFFF) & ~0xFFFFu;
+    g_user.Remove(b, e - b);
+    Reservation r{e - b, 4, std::vector<uint8_t>((e - b) / kPage, 1)};  // 4 is PAGE_READWRITE
+    g_reserved[b] = std::move(r);
+    Commit(b, e - b);
+}
+
+static Reservation* FindReservation(uint32_t addr, uint32_t* start) {
+    auto it = g_reserved.upper_bound(addr);
+    if (it == g_reserved.begin()) return nullptr;
+    --it;
+    if (addr >= it->first + it->second.size) return nullptr;
+    *start = it->first;
+    return &it->second;
+}
+
+uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t protect) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    if (!size) return 0xC000000D;  // STATUS_INVALID_PARAMETER
+    bool reserve = type & kMemReserve;
+    bool commit = type & kMemCommit;
+    if (!base && commit) reserve = true;
+    if (reserve) {
+        uint32_t sz = (size + 0xFFFF) & ~0xFFFFu;
+        uint32_t a;
+        if (base) {
+            a = base & ~0xFFFFu;
+            sz = ((base + size + 0xFFFF) & ~0xFFFFu) - a;
+            if (!g_user.IsFree(a, sz)) return 0xC0000018;  // STATUS_CONFLICTING_ADDRESSES
+            g_user.Remove(a, sz);
+        } else {
+            a = g_user.Alloc(sz, 0x10000, kUserLow, kUserHigh - 1, type & kMemTopDown);
+            if (!a) return 0xC0000017;  // STATUS_NO_MEMORY
+            g_user.Forget(a);
+        }
+        g_reserved[a] = Reservation{sz, protect, std::vector<uint8_t>(sz / kPage, 0)};
+        base = a;
+        size = sz;
+    }
+    if (commit) {
+        uint32_t start;
+        Reservation* r = FindReservation(base, &start);
+        if (!r) return 0xC0000045;  // STATUS_INVALID_PAGE_PROTECTION stands in for not reserved
+        uint32_t first = base & ~(kPage - 1);
+        uint32_t end = (base + size + kPage - 1) & ~(kPage - 1);
+        if (end > start + r->size) return 0xC0000018;  // STATUS_CONFLICTING_ADDRESSES
+        Commit(first, end - first);
+        for (uint32_t p = first; p < end; p += kPage) r->commit[(p - start) / kPage] = 1;
+        base = first;
+        size = end - first;
+    }
+    return 0;
+}
+
+uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    uint32_t start;
+    Reservation* r = FindReservation(base, &start);
+    if (!r) return 0xC000009F;  // STATUS_MEMORY_NOT_ALLOCATED
+    if (type & kMemRelease) {
+        uint32_t sz = r->size;
+        Decommit(start, sz);
+        g_reserved.erase(start);
+        g_user.Release(start, sz);
+        base = start;
+        size = sz;
+        return 0;
+    }
+    uint32_t first = base & ~(kPage - 1);
+    uint32_t end = size ? (base + size + kPage - 1) & ~(kPage - 1) : start + r->size;
+    Decommit(first, end - first);
+    for (uint32_t p = first; p < end; p += kPage) r->commit[(p - start) / kPage] = 0;
+    base = first;
+    size = end - first;
+    return 0;
+}
+
+bool QueryVirtual(uint32_t addr, RegionInfo& out) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    uint32_t start;
+    Reservation* r = FindReservation(addr, &start);
+    std::memset(&out, 0, sizeof(out));
+    if (!r) {
+        out.base = addr & ~(kPage - 1);
+        auto it = g_reserved.upper_bound(addr);
+        uint32_t next = it == g_reserved.end() ? kUserHigh : it->first;
+        out.size = next > out.base ? next - out.base : kPage;
+        out.state = 0x10000;  // MEM_FREE
+        out.protect = 1;      // PAGE_NOACCESS
+        return addr < kUserHigh;
+    }
+    uint32_t page = (addr - start) / kPage;
+    uint8_t c = r->commit[page];
+    uint32_t n = page;
+    while (n < r->commit.size() && r->commit[n] == c) n++;
+    out.base = start + page * kPage;
+    out.alloc_base = start;
+    out.alloc_protect = r->protect;
+    out.size = (n - page) * kPage;
+    out.state = c ? kMemCommit : kMemReserve;
+    out.protect = c ? r->protect : 0;
+    out.type = 0x20000;  // MEM_PRIVATE
+    return true;
+}
+
+uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint32_t align) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    size = (size + kPage - 1) & ~(kPage - 1);
+    if (!size) size = kPage;
+    align = std::max<uint32_t>(align, kPage);
+    uint32_t lo = kContiguousBase | (lowest & (kPhysicalSize - 1));
+    uint32_t hi = highest >= kPhysicalSize - 1 ? kContiguousBase + kPhysicalSize - 1 : kContiguousBase | highest;
+    // highest fit first: low memory stays free for requests limited to it (D3D report pages, first 16 MB)
+    uint32_t a = g_contig.Alloc(size, align, lo, hi, true);
+    if (!a) {
+        LOGE("memory: contiguous allocation of %X bytes failed (%X..%X align %X), %llu KB in use", size, lowest, highest, align,
+             (unsigned long long)(g_contig.Used() >> 10));
+        return 0;
+    }
+    Commit(a, size);
+    std::memset(g_base + a, 0, size);
+    return a;
+}
+
+void FreeContiguous(uint32_t va) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    uint32_t size;
+    if (g_contig.Free(va, &size)) Decommit(va, size);
+}
+
+uint32_t AllocSystem(uint32_t size, uint32_t align) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    size = (size + 15) & ~15u;
+    if (!size) size = 16;
+    uint32_t a = g_system.Alloc(size, std::max<uint32_t>(align, 16), kSystemBase, kSystemBase + kSystemSize - 1, false);
+    if (!a) return 0;
+    Commit(a, size);
+    std::memset(g_base + a, 0, size);
+    return a;
+}
+
+void FreeSystem(uint32_t va) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_system.Free(va);
+}
+
+uint32_t AllocStack(uint32_t size) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    size = (size + 0xFFFF) & ~0xFFFFu;
+    // one uncommitted guard page below the stack
+    uint32_t a = g_stacks.Alloc(size + 0x10000, 0x10000, kStackBase, kStackBase + kStackSize - 1, false);
+    if (!a) return 0;
+    Commit(a + 0x10000, size);
+    g_stack_tops[a + 0x10000 + size] = a;
+    return a + 0x10000 + size;
+}
+
+void FreeStack(uint32_t top) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    auto it = g_stack_tops.find(top);
+    if (it == g_stack_tops.end()) return;
+    uint32_t size;
+    if (g_stacks.Free(it->second, &size)) Decommit(it->second, size);
+    g_stack_tops.erase(it);
+}
+
+uint32_t AllocationSize(uint32_t va) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (uint32_t s = g_contig.SizeOf(va)) return s;
+    if (uint32_t s = g_system.SizeOf(va)) return s;
+    uint32_t start;
+    if (Reservation* r = FindReservation(va, &start)) return r->size - (va - start);
+    return 0;
+}
+
+uint32_t PhysicalFromVirtual(uint32_t va) {
+    if (InPhysical(va)) return va & (kPhysicalSize - 1);
+    return va;
+}
+
+uint32_t VirtualFromPhysical(uint32_t pa) {
+    if (pa < kPhysicalSize) return kContiguousBase | pa;
+    return pa;
+}
+
+Stats Query() {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Stats s{};
+    s.total_pages = kPhysicalSize / kPage;
+    uint64_t vc = 0;
+    for (auto& [a, r] : g_reserved)
+        for (uint8_t c : r.commit) vc += c;
+    s.virtual_committed = uint32_t(vc);
+    s.contiguous_used = uint32_t(g_contig.Used() / kPage);
+    s.system_used = uint32_t(g_system.Used() / kPage);
+    uint64_t used = vc + s.contiguous_used + s.system_used;
+    s.available_pages = used >= s.total_pages ? 0 : uint32_t(s.total_pages - used);
+    return s;
+}
+
+}  // namespace mem

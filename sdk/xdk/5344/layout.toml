@@ -1,0 +1,61 @@
+# XDK 5344 library data layouts the runtime reads or writes. DRAFT from the Speed Kings
+# (title 0x4143000B) bootstrap, 2026-12-14. 5344 is a transitional CDevice generation:
+# neither the 4831/4928 layout nor the reorganised 5659/5849 one. Time (+0x2C) already
+# matches 5849; Transforms/Textures/Palettes sit at the 4928 offsets + 0x30; the
+# frame-buffer fields and total size are smaller than both. The device is a static
+# struct at 0x1CE8A0; D3D_pDevice (0x1D0918) points at it; its miniport is embedded
+# at +0x17F8 (D3DDevice_Release 0x1C6851 forms lea ecx, [dev + 0x17F8]).
+# Fields marked CARRIED are derived by miniport arithmetic from the 5849 layout
+# (miniport-relative offsets identical there and in 4928) and still need direct
+# proof from this XBE before a real build relies on them.
+[layout]
+CDevice_Push              = 0x0    # D3DDevice_SetTexture 0x1C1D20 reads it, compares with +4, calls MakeSpace 0x1C3140 when full
+CDevice_PushThreshold     = 0x4    # D3DDevice_SetTexture 0x1C1D23 compares the push pointer with it
+CDevice_Flags             = 0x8    # Direct3D_CreateDevice 0x1C2B6F reads [dev + 8] (0x1CE8A8), ors BehaviorFlags & 0x10, stores back 0x1C2B97
+CDevice_BaseVertex        = 0x1C   # D3DDevice_SetIndices 0x1C1F7E stores BaseVertexIndex at [dev + 0x1C]
+CDevice_Time              = 0x2C   # D3DDevice_SetTexture 0x1C1CF3 stamps the old texture with [dev + 0x2C]; D3D_BlockOnTime 0x1C3026 compares against it (5849 offset, not 4928's 0x30)
+CDevice_PixelShader       = 0x36C  # D3DDevice_SetPixelShader 0x1CC4AA reads the old handle, 0x1CC4B4 stores the new one at [dev + 0x36C]
+CDevice_VertexShader      = 0x37C  # D3DDevice_SetVertexShader 0x1C0D91 reads [dev + 0x37C]; CreateDevice inner 0x1C66A0 stores the FVF shader object 0x1D17D0 there
+CDevice_IndexBuffer       = 0x388  # D3DDevice_SetIndices 0x1C1F5B reads the old buffer, 0x1C1F81 stores the new one at [dev + 0x388]
+CDevice_Transforms        = 0x840  # D3DDevice_SetTransform 0x1C1A59 copies 16 dwords to dev + 0x840 + type * 64 (4928: 0x810, 5849: 0xC60)
+CDevice_Textures          = 0xB68  # D3DDevice_SetTexture 0x1C1CE0 reads, 0x1C1D17 stores [dev + stage * 4 + 0xB68] (4928: 0xB38, 5849: 0xF88)
+CDevice_Palettes          = 0xB78  # D3DDevice_SetPalette 0x1C1E9F reads [dev + index * 4 + 0xB78] (4928: 0xB48, 5849: 0xF98)
+CDevice_RenderTarget      = 0x15E4 # D3DDevice_SetRenderTarget 0x1C13E7 defaults a NULL argument to [dev + 0x15E4]; D3DDevice_Clear 0x1C2753 reads it
+CDevice_Depth             = 0x15E8 # D3DDevice_Clear 0x1C274B reads the depth surface at [dev + 0x15E8]
+CDevice_BackBuffer        = 0x15F4 # D3DDevice_GetBackBuffer2 0x1C16ED returns [dev + index * 4 + 0x15F4] for index 0
+CDevice_FrontBuffer       = 0x15F8 # D3DDevice_GetBackBuffer2 returns [dev + 0x15F8] for index -1; CreateDevice inner 0x1C665E passes it on
+CDevice_AutoDepth         = 0x1600 # proven phase 2: frame-buffer init 0x1C6D12 stores the auto depth tile descriptor (dev + 0x164C) here; CreateDevice inner 0x1C66CE passes it with BackBuffer to SetRenderTarget
+CDevice_VBlankEvent       = 0x198C # D3DDevice_BlockUntilVerticalBlank 0x1C210B clears SignalState at [dev + 0x1990], 0x1C2117 waits on dev + 0x198C (miniport + 0x94)
+CDevice_SwapCount         = 0x2048 # D3DDevice_Swap 0x1CC34E/0x1CC38E increments [dev + 0x2048], 0x1CC3C7 returns it
+CDevice_Size              = 0x2070 # Direct3D_CreateDevice failure path 0x1C2BBE clears 0x81C dwords (0x2070 bytes) at 0x1CE8A0; miniport 0x17F8 + 0x878
+# CDevice_VBlankCallback omitted (unknown): miniport arithmetic suggests 0x1988, but no reference in the D3D section; runtime skips it
+CDevice_DisplayFlags      = 0x19AC # proven phase 2: GetRasterStatus 0x1C20C0 tests it for vblank/field status; Swap reads it at 0x1CC157
+CDevice_VBlankCount       = 0x19B8 # proven phase 2: GetRasterStatus 0x1C20C0 reports [dev + 0x19B8] as the scanline
+CDevice_Field             = 0x19C8 # proven phase 2: GetRasterStatus 0x1C20C0 reads [dev + 0x19C8] for the field status
+# CDevice_GammaRamps omitted (unknown): miniport arithmetic suggests 0x19D4, semantics unproven and SetGammaRamp is not called; runtime skips it
+# CDevice_GammaPending omitted (unknown): miniport arithmetic suggests 0x1FD4, no reference found; runtime skips it
+# Unproven, values below are placeholders carried from 4928 and MUST be proven
+# from this XBE (SetViewport / frame-buffer init) before use:
+CDevice_ZScale            = 0x530 # proven phase 2: viewport helper 0x1BFDB0 multiplies (MaxZ - MinZ) and MinZ by [dev + 0x530]
+CDevice_SuperSampleX      = 0x544 # proven phase 2: viewport helper 0x1BFDB0 multiplies Viewport.Width by [dev + 0x544]
+CDevice_SuperSampleY      = 0x548 # proven phase 2: viewport helper 0x1BFDB0 multiplies Viewport.Height by [dev + 0x548]
+# CDevice_BackBufferScale omitted (unknown): no field proven; 0x554/0x558 are multisample exponents, 0x528 is a projection term; runtime skips the 1.0 write
+CDevice_Viewport          = 0xac0 # proven phase 2: SetViewport 0x1C1B50 stores X/Y/Width/Height/MinZ/MaxZ at dev + 0xAC0..0xAD4
+CDevice_ScreenSpaceOffset = 0xad8 # proven phase 2: helpers 0x1BF5D0/0x1BF700 add [dev + 0xAD8]/[dev + 0xADC] to the viewport offset; CreateDevice inner stores them at 0x1C5B46/0x1C5B4C
+# D3D8 globals
+DirtyFlags_Texture        = 0x4800 # D3DDevice_SetPixelShader 0x1CC4C2 ors 0x4800 into D3D_DirtyFlags (0x1D0920), same as 4928/5849
+TextureState_Stage        = 32     # proven 0.1.4: texture-state setter 0x1BF4D0 shifts stage << 5 into D3D_DeferredTextureState
+Stream_Size               = 12     # proven phase 2: SetStreamSource 0x1C0490 indexes D3D_Streams by stream * 12
+Stream_Stride             = 0x0    # proven phase 2: SetStreamSource stores the stride at entry + 0
+Stream_Buffer             = 0x8    # proven phase 2: SetStreamSource stores the buffer at entry + 8
+PixelShader_Definition    = 0x8    # proven 0.1.4: D3DDevice_SetPixelShader 0x1CC521 reads the definition at [handle + 8]
+# DSOUND
+CDirectSoundStream_Vtable  = 0x0   # constructor 0x15D713 stores 0x1F7408 at [this]
+CDirectSoundStream_Vtable2 = 0x4   # constructor 0x15D70C stores 0x1F73FC at [this + 4]
+EffectsImage_Skip0         = 0x804 # CARRIED from 4928, unproven here
+EffectsImage_Skip1         = 0x80C # CARRIED from 4928, unproven here
+EffectsImage_Desc          = 0x818 # CARRIED from 4928/5849, unproven here
+# XAPI XPP device type record
+XPP_Current               = 0x0    # CARRIED from 4831/5849 (identical in both), unproven here
+XPP_Changed               = 0x4    # CARRIED, see XPP_Current
+XPP_Previous              = 0x8    # CARRIED, see XPP_Current

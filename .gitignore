@@ -1,0 +1,20 @@
+# game files: bring your own legally acquired copy
+assets/
+*.xbe
+*.iso
+# fetched dependencies
+third_party/
+# local build state
+local.properties
+build-local.sh
+.gradle/
+app/build/
+app/.cxx/
+build/
+out/
+*.apk
+*.aab
+*.log
+*.jks
+*.keystore
+.DS_Store
