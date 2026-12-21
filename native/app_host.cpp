@@ -204,6 +204,17 @@ void Load() {
         LOGI("settings: migration 4 applied once: PAUSE/GYRO centred, "
              "KAMERA back to scale 1 (editor can change both, never repeated)");
     }
+    if (mig.fullscreen_applied) {
+        // 1.0.0 presented the FULL SCREEN default pillarboxed 4:3
+        // (portrait display mode read as width/height) and stretched
+        // when wide; move once to fullscreen + ultrawide widening.
+        // A deliberate narrower ratio stands, 4:3 was the bug's face.
+        if (game::Opt().aspect_ratio == 133) game::Opt().aspect_ratio = 0;
+        game::Opt().ultrawide = true;
+        LOGI("settings: migration 5 applied once: fullscreen aspect %u "
+             "ultrawide on (panel can change both, never repeated)",
+             game::Opt().aspect_ratio);
+    }
     if (mig.applied || mig.version != saved_migration) Save();
     PushOrientation();
 }

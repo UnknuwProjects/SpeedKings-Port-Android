@@ -15,7 +15,7 @@ struct Options {
     uint32_t screen_filter = 0;  // the present's look: 0 none, 1 sharpen, 2 vivid, 3 scanlines, 4 CRT, 5 HDR
     uint32_t anti_aliasing = 0;  // kAaOff, kAaFxaa or kAaSsaa
     uint32_t aspect_ratio = 0;   // the frame's shape in hundredths (133 is 4:3), 0 the whole screen; common/aspect.h
-    bool ultrawide = false;      // a frame wider than 4:3 shows more of the sides instead of stretching, common/aspect.h
+    bool ultrawide = true;   // default on: a frame wider than 4:3 shows more of the sides instead of stretching, common/aspect.h
     bool bloom = true;           // the glow added over the frame, native/vulkan.cpp skips it when off
     bool fog = true;             // the distance fog, native/vulkan.cpp draws without it when off
     bool dyn_res = false;        // dynamic resolution: the host steps the render scale to hold the frame rate

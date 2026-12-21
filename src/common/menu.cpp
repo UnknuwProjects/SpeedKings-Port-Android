@@ -167,6 +167,69 @@ bool ToggleRow(const char* label, const char* id, bool* v, const char* desc) {
     return clicked;
 }
 
+
+// Meter FPS + Watermark on ONE compact row (Connor 2026-12-21: the
+// three stacked rows pushed the FPS line off the panel): switch,
+// MERGE|PISAH, and the PISAH place only while apart. No watermark
+// on/off - it follows the meter.
+bool MeterWatermarkRow(const char* meter_label, bool* show_fps,
+                       int* wm_mode, int* wm_pos,
+                       const char* const* pos_opts) {
+    bool changed = false;
+    const float h = 56.0f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto seg = [&](const char* id, const char* const* opts, int count,
+                   int* sel, float cell_w) {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float w = cell_w * float(count);
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
+                          IM_COL32(38, 38, 44, 255), h * 0.5f);
+        ImVec2 a(p.x + cell_w * float(*sel) + 3.0f, p.y + 3.0f);
+        ImVec2 b(p.x + cell_w * float(*sel + 1) - 3.0f, p.y + h - 3.0f);
+        dl->AddRectFilled(a, b, IM_COL32(200, 22, 28, 255), (h - 6.0f) * 0.5f);
+        for (int i = 0; i < count; i++) {
+            if (i) ImGui::SameLine(0, 0);
+            ImGui::PushID(id); ImGui::PushID(i);
+            if (ImGui::InvisibleButton("##seg1", ImVec2(cell_w, h)) && *sel != i) {
+                *sel = i; changed = true;
+            }
+            ImGui::PopID(); ImGui::PopID();
+            ImVec2 ts = ImGui::CalcTextSize(opts[i]);
+            dl->AddText(ImVec2(p.x + cell_w * (float(i) + 0.5f) - ts.x * 0.5f,
+                               p.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
+                        IM_COL32(255, 255, 255, 255), opts[i]);
+        }
+    };
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(meter_label);
+    ImGui::SameLine(0, 16.0f);
+    {
+        const float sw_w = 104.0f;
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##show_fps1", ImVec2(sw_w, h))) {
+            *show_fps = !*show_fps; changed = true;
+        }
+        dl->AddRectFilled(p, ImVec2(p.x + sw_w, p.y + h),
+                          *show_fps ? IM_COL32(200, 22, 28, 255)
+                                    : IM_COL32(58, 58, 66, 255), h * 0.5f);
+        float kx = p.x + (*show_fps ? sw_w - h * 0.5f : h * 0.5f);
+        dl->AddCircleFilled(ImVec2(kx, p.y + h * 0.5f), h * 0.5f - 5.0f,
+                            IM_COL32(255, 255, 255, 255));
+    }
+    ImGui::SameLine(0, 36.0f);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Watermark");
+    ImGui::SameLine(0, 16.0f);
+    const char* wm_opts[2] = {"MERGE", "PISAH"};
+    seg("##wm1", wm_opts, 2, wm_mode, 150.0f);
+    if (*wm_mode == 1) {
+        ImGui::SameLine(0, 24.0f);
+        seg("##wmpos1", pos_opts, 3, wm_pos, 150.0f);
+    }
+    RowLine();
+    return changed;
+}
+
 // segmented row: label left, a pill of choices flush at the right edge
 // (red segment = picked, dark = the rest), same height as the toggle
 // switches. Disabled rows stay visible but dimmed and untappable, so
@@ -790,33 +853,28 @@ void MenuUi(double fps) {
     }
     RowLine();
     {
+        int wm_mode = o.watermark_merge ? 0 : 1;
+        int wm_pos_sel = o.watermark_pos <= 2 ? int(o.watermark_pos) : 0;
+        const char* wm_pos_opts[3] = {L("LEFT", "KIRI"), L("CENTRE", "TENGAH"),
+                                      L("RIGHT", "KANAN")};
+        if (MeterWatermarkRow(L("FPS meter", "Meter FPS"), &o.show_fps,
+                              &wm_mode, &wm_pos_sel, wm_pos_opts)) {
+            o.watermark_merge = wm_mode == 0;
+            o.wm_merge = o.watermark_merge;
+            o.watermark_pos = uint32_t(wm_pos_sel);
+            o.wm_pos = o.watermark_pos;
+            changed = true;
+        }
+    }
+    {
         const float col_gap = 36.0f;
         const float col_w = (ImGui::GetContentRegionAvail().x - col_gap) * 0.5f;
         const float row_h = 56.0f + ImGui::GetStyle().ItemSpacing.y * 2.0f + 2.0f;
-        const float col_h = row_h * 8.0f + 8.0f;  // left column rows
+        const float col_h = row_h * 5.0f + 8.0f;  // item rows per column
         ImGui::BeginChild("##fps_hud_left", ImVec2(col_w, col_h), false,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                               ImGuiWindowFlags_NoMove);
         ImGui::SetWindowFontScale(kPanelFontScale);
-        changed |= ToggleRow(L("FPS meter", "Meter FPS"), "##show_fps", &o.show_fps, nullptr);
-        {
-            const char* wm_opts[2] = {"MERGE", "PISAH"};
-            int wm_mode = o.watermark_merge ? 0 : 1;
-            if (SegmentedRow("Watermark", "##watermark_merge", wm_opts, 2, &wm_mode, true)) {
-                o.watermark_merge = wm_mode == 0;
-                o.wm_merge = o.watermark_merge;  // legacy mirror for the current HUD
-                changed = true;
-            }
-            const char* wm_pos_opts[3] = {L("LEFT", "KIRI"), L("CENTRE", "TENGAH"),
-                                          L("RIGHT", "KANAN")};
-            int wm_pos_sel = o.watermark_pos <= 2 ? int(o.watermark_pos) : 0;
-            if (SegmentedRow(L("Position", "Posisi"), "##watermark_pos", wm_pos_opts, 3,
-                             &wm_pos_sel, !o.watermark_merge)) {
-                o.watermark_pos = uint32_t(wm_pos_sel);
-                o.wm_pos = o.watermark_pos;  // legacy mirror for the current HUD
-                changed = true;
-            }
-        }
         changed |= ToggleRow("FPS", "##fps_show_fps", &o.fps_show_fps, nullptr);
         changed |= ToggleRow("AVG", "##fps_show_avg", &o.fps_show_avg, nullptr);
         changed |= ToggleRow("Frametime (ms)", "##fps_show_frametime",
@@ -880,8 +938,8 @@ void MenuUi(double fps) {
             first = false;
         }
     }
-    Desc(L("FULL SCREEN stretches to fill. 4:3 is the original shape with side bars. Restart to apply.",
-           "FULL SCREEN meregang memenuhi layar. 4:3 bentuk asli, bar di samping. Mulai ulang untuk menerapkan."));
+    Desc(L("FULL SCREEN fills the screen. With Ultrawide view on the camera widens instead of stretching. 4:3 is the original shape with side bars. Restart to apply.",
+           "FULL SCREEN memenuhi layar. Dengan Pandangan ultrawide menyala kamera melebar, bukan meregang. 4:3 bentuk asli, bar di samping. Mulai ulang untuk menerapkan."));
     RowLine();
     changed |= ToggleRow(L("Ultrawide view", "Pandangan ultrawide"), "##ultrawide", &o.ultrawide,
                          L("Wider camera instead of stretching (experimental). Only above 4:3. Restart to apply.",

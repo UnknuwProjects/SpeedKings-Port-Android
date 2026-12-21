@@ -27,7 +27,7 @@ namespace game {
 // before this migration moves once to 60, explained that session
 // (Options::migration_fps_note); any other saved cap stands, and a
 // 30 the player picks after the migration is explicit and stays.
-inline constexpr int64_t kSettingsMigration = 4;
+inline constexpr int64_t kSettingsMigration = 5;
 
 struct SettingsMigration {
     bool applied = false;         // any value below replaced the saved one
@@ -35,6 +35,7 @@ struct SettingsMigration {
     bool fps_applied = false;     // migration 2 replaced a saved 30 FPS cap with 60
     bool simple_fps_applied = false;  // migration 3 set the simple FPS HUD
     bool layout_applied = false;      // migration 4 centred PAUSE/GYRO, shrank KAMERA
+    bool fullscreen_applied = false;  // migration 5 fullscreen + ultrawide default
     uint32_t render_percent = 70;  // app::Settings::render_percent after migration
     bool dyn_res = true;           // Options::dyn_res after migration
     uint32_t fps_cap = 60;         // app::Settings::fps_cap after migration (0 unlimited)
@@ -77,8 +78,10 @@ inline SettingsMigration MigrateSettings(int64_t saved_version, bool had_saved_f
             m.simple_fps_applied = true;
         if (saved_version < 4)
             m.layout_applied = true;
+        if (saved_version < 5)
+            m.fullscreen_applied = true;
         m.applied = m.render_applied || m.fps_applied || m.simple_fps_applied ||
-                    m.layout_applied;
+                    m.layout_applied || m.fullscreen_applied;
     }
     return m;
 }

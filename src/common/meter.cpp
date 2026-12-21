@@ -126,14 +126,11 @@ bool DrawFpsMeter(double fps) {
     }
     LogAvailability(st, gpu_load, gpu_vendor);
 
-    // the watermark is always shown (Connor 2026-12-21): merged at
-    // the bar's end, or separate along the bottom; with the meter
-    // itself off it falls back to the bottom pill either way
-    const bool wm_merged = o.watermark_merge && o.show_fps;
-    if (!o.show_fps) {
-        DrawWatermarkPill(W, H, int(o.watermark_pos));
-        return false;
-    }
+    // the watermark follows the meter (Connor 2026-12-21): merged
+    // at the bar's end or separate along the bottom, and hidden
+    // with the meter off in both modes - no pill left behind
+    if (!meter::WatermarkVisible(o.show_fps)) return false;
+    const bool wm_merged = o.watermark_merge;
 
     const meter::Items items{o.fps_show_fps, o.fps_show_avg,
                              o.fps_show_frametime, o.fps_show_graph,

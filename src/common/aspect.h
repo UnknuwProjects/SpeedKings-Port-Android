@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "app/app.h"
+#include "common/aspect_logic.h"
 #include "common/options.h"
 
 namespace game {
@@ -30,7 +31,7 @@ inline float ScreenAspect() {
     uint64_t k = uint64_t(s.width) << 32 | s.height;
     if (key.exchange(k) != k) {
         app::Mode m = app::Output();
-        aspect = std::max(float(m.width) / std::max(m.height, 1u), 4.0f / 3.0f);
+        aspect = ScreenAspectOf(m.width, m.height);
     }
     return aspect;
 }

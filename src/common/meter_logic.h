@@ -49,6 +49,11 @@ struct Segment {
     std::string text;  // empty for the graph, whose width is pixels
 };
 
+// The watermark rides on the FPS meter (Connor 2026-12-21): meter
+// off hides it in both MERGE and PISAH; the panel keeps only the
+// MERGE|PISAH choice, no watermark on/off switch.
+inline bool WatermarkVisible(bool show_fps) { return show_fps; }
+
 inline bool PercentOk(int v) { return v >= 0 && v <= 100; }
 inline bool TempOk(float v) { return v > 0.0f && v < 120.0f; }
 
