@@ -21,6 +21,7 @@
 #include "common/meter.h"
 #include "common/panel_gestures.h"
 #include "common/options.h"
+#include "common/pad_panel_logic.h"
 #include "common/steer_logic.h"
 #include "common/loading.h"
 #include "common/auto_gas.h"
@@ -415,11 +416,14 @@ void ClearAll() {
 bool Active() {
     // The overlay stays up on the Input Name screen, keyboard or not
     // (0.1.19 hid it for the whole screen; it only came back after a
-    // panel open/close). Only the panel / touch-off hides it. The layout
-    // editor shows it even with touch controls off, so the player can
-    // arrange buttons before turning them on.
-    return (game::Opt().touch_controls || controls::LayoutEdit()) &&
-           !game::Opt().panel_open;
+    // panel open/close). The panel / touch-off hides it, and so does a
+    // connected gamepad (1.0.2): pad in hand, buttons step aside, and
+    // unplugging brings them back. The layout editor always shows
+    // them, so arranging works with a pad plugged in.
+    return game::padpanel::TouchVisible(game::Opt().touch_controls,
+                                        game::Opt().panel_open,
+                                        input::PadConnected(),
+                                        controls::LayoutEdit());
 }
 // Manual KEYBOARD pill on the Input Name screen, top centre clear of
 // the grid: tap raises/drops the phone keyboard; it never rises alone.
@@ -618,7 +622,16 @@ bool OnEvent(const SDL_Event& e) {
 }
 
 void Apply(int, input::Pad& pad) {
-    if (!Active() || controls::LayoutEdit()) return;
+    if (!Active() || controls::LayoutEdit()) {
+        // a pad taking over ends Auto Gas: it must not resume by
+        // itself when the pad is unplugged
+        if (input::PadConnected()) {
+            g_auto_gas.store(false, std::memory_order_relaxed);
+            g_auto_reveal.store(false, std::memory_order_relaxed);
+            g_auto_progress.store(0.0f, std::memory_order_relaxed);
+        }
+        return;
+    }
     pad.connected = true;
     uint32_t mask = DownMask();
     for (int i = 0; i < kCount; i++) {

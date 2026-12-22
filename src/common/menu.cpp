@@ -19,6 +19,7 @@
 #include "common/gyro_calibration.h"
 #include "common/meter.h"
 #include "common/options.h"
+#include "common/pad_panel_logic.h"
 #include "common/panel_gestures.h"
 #include "common/save_button_logic.h"
 #include "common/stats.h"
@@ -35,6 +36,7 @@ bool g_open = false;
 int g_tab = 0;  // Cheat/Bahasa/Grafis/Rasio/Kontrol
 gestures::DragScroll g_scroll;  // drag-the-text scrolling, panel_gestures.h
 bool g_scroll_top = false;      // tab just changed: rows start at the top
+bool g_nav_focus = false;       // gamepad: focus the tab on open/tab switch
 bool g_dirty = false;       // settings changed, save debounced (below)
 bool g_was_open = false;    // panel-open edge: snapshot restart fields
 savebtn::RestartFields g_restart_at_open;
@@ -81,10 +83,11 @@ void PushPanelStyle() {
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 26.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 8.0f);
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.89f, 0.12f, 0.14f, 0.8f));
+    ImGui::PushStyleColor(ImGuiCol_NavHighlight, ImVec4(1.0f, 0.35f, 0.38f, 1.0f));
 }
 void PopPanelStyle() {
     ImGui::PopStyleVar(5);
-    ImGui::PopStyleColor(21);
+    ImGui::PopStyleColor(22);
 }
 
 // PES-style rows (0.1.39): every setting is one aligned row, label in
@@ -589,7 +592,12 @@ void MenuUi(double fps) {
     if (DrawGearButton(g_open, g_open ? L("CLOSE", "TUTUP") : "MENU"))
         g_open = !g_open;
     o.panel_open = g_open;
-    if (g_open && !g_was_open) g_restart_at_open = RestartNow();
+    if (g_open && !g_was_open) {
+        g_restart_at_open = RestartNow();
+        // a pad player lands on the selected tab, ready for D-pad/stick;
+        // without this ImGui nav has no focus and ignores the pad
+        if (input::PadConnected()) g_nav_focus = true;
+    }
     g_was_open = g_open;
     if (!g_open) {
         g_scroll.Reset();  // no leftover fling when the panel reopens
@@ -665,6 +673,24 @@ void MenuUi(double fps) {
         ImGui::Dummy(ImVec2(w, h));
     }
 
+    // Gamepad panel control (1.0.2): L1/R1 switch tabs, B closes.
+    // A slider being tweaked keeps L1/R1/B for itself (ImGui's tweak
+    // and cancel), and a binding capture keeps every press.
+    if (controls::CaptureAction() < 0 && g_cal == CalState::Idle &&
+        !ImGui::IsAnyItemActive()) {
+        int dir = (ImGui::IsKeyPressed(ImGuiKey_GamepadR1) ? 1 : 0) -
+                  (ImGui::IsKeyPressed(ImGuiKey_GamepadL1) ? 1 : 0);
+        if (dir != 0) {
+            g_tab = padpanel::CycleTab(g_tab, dir);
+            g_scroll.Reset();
+            g_scroll_top = true;
+            g_nav_focus = true;
+        } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
+            g_open = false;
+            o.panel_open = false;
+        }
+    }
+
     // tab bar pinned above the scrolling rows: selected tab is a
     // solid red block, the rest plain text on the panel background
     const char* tabs[5] = {"CHEAT", L("LANGUAGE", "BAHASA"), L("GRAPHICS", "GRAFIS"),
@@ -682,6 +708,10 @@ void MenuUi(double fps) {
                                   : ImVec4(0.78f, 0.78f, 0.82f, 1.0f));
         char label[64];
         std::snprintf(label, sizeof(label), "%s##tab%d", tabs[i], i);
+        if (g_nav_focus && sel) {
+            ImGui::SetKeyboardFocusHere();
+            g_nav_focus = false;
+        }
         if (ImGui::Button(label, ImVec2(tab_w, 68)) && g_tab != i) {
             g_tab = i;
             g_scroll.Reset();
@@ -1070,8 +1100,8 @@ void MenuUi(double fps) {
         }
         RowLine();
     }
-    Desc(L("Open/close this panel from the gamepad: L3+R3 or Back+Start. Navigate with D-pad/stick, A selects, B backs.",
-           "Buka/tutup panel ini dari gamepad: L3+R3 atau Back+Start. Navigasi D-pad/stick, A memilih, B kembali."));
+    Desc(L("Panel from the gamepad: L3+R3 or Back+Start opens it, D-pad/left stick moves, A selects, B closes, L1/R1 switch tabs, right stick scrolls. Touch buttons hide while a gamepad is connected.",
+           "Panel dari gamepad: L3+R3 atau Back+Start membuka, D-pad/stick kiri bergerak, A memilih, B menutup, L1/R1 ganti tab, stick kanan scroll. Tombol sentuh sembunyi selama gamepad terhubung."));
     RowLabel(L("Test vibration", "Tes getar"));
     {
         float ctrl_w = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x;
@@ -1144,6 +1174,20 @@ void MenuUi(double fps) {
         if (ImGui::Button(L("Cancel", "Batal"), ImVec2(hapus_w, 0)))
             controls::CaptureAction() = -1;
     }
+    }
+    // right-stick scroll: full tilt crosses the panel in about a
+    // second; D-pad/stick focus movement scrolls on its own
+    {
+        const ImGuiIO& io = ImGui::GetIO();
+        auto analog = [&io](ImGuiKey k) {
+            return io.KeysData[k - ImGuiKey_KeysData_OFFSET].AnalogValue;
+        };
+        float ry = analog(ImGuiKey_GamepadRStickDown) -
+                   analog(ImGuiKey_GamepadRStickUp);
+        float step = padpanel::ScrollStep(ry, ImGui::GetIO().DeltaTime);
+        if (step != 0.0f)
+            ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + step, 0.0f,
+                                         ImGui::GetScrollMaxY()));
     }
     // drag-scroll, decided now that this frame's rows are submitted:
     // on the click frame a control under the finger is already the

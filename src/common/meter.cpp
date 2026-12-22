@@ -89,7 +89,7 @@ void DrawWatermarkPill(float W, float H, int pos) {
     ImGui::Begin("##wm", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_AlwaysAutoResize |
-                     ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoSavedSettings);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -179,7 +179,7 @@ bool DrawFpsMeter(double fps) {
                                          : ImGuiCond_Appearing);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration |
                              ImGuiWindowFlags_AlwaysAutoResize |
-                             ImGuiWindowFlags_NoBackground |
+                             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav |
                              ImGuiWindowFlags_NoSavedSettings;
     if (o.fps_lock) flags |= ImGuiWindowFlags_NoInputs;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -272,7 +272,7 @@ bool DrawGearButton(bool panel_open, const char* label) {
     ImGui::Begin("##gear", nullptr,
                  ImGuiWindowFlags_NoDecoration |
                      ImGuiWindowFlags_AlwaysAutoResize |
-                     ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoSavedSettings);
     const ImVec2 gp = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::InvisibleButton("##gearbtn", ImVec2(gear, gear));

@@ -217,13 +217,15 @@ void NewFrame(float width, float height) {
             io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, false, 0);
             io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickUp, false, 0);
             io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, false, 0);
+            io.AddKeyAnalogEvent(ImGuiKey_GamepadRStickUp, false, 0);
+            io.AddKeyAnalogEvent(ImGuiKey_GamepadRStickDown, false, 0);
             fed = false;
         }
         return;
     }
     fed = true;
     bool down[std::size(kMap)] = {};
-    float axes[2] = {0, 0};  // left stick x, y - the strongest deflection wins
+    float axes[3] = {0, 0, 0};  // left stick x, y + right stick y (scroll)
     bool any = false;
     for (int i = 0; i < count; i++) {
         SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
@@ -232,8 +234,11 @@ void NewFrame(float width, float height) {
         any = true;
         for (size_t m = 0; m < std::size(kMap); m++)
             down[m] = down[m] || SDL_GetGamepadButton(pad, kMap[m].button);
-        for (int a = 0; a < 2; a++) {
-            float v = SDL_GetGamepadAxis(pad, a == 0 ? SDL_GAMEPAD_AXIS_LEFTX : SDL_GAMEPAD_AXIS_LEFTY) / 32767.0f;
+        for (int a = 0; a < 3; a++) {
+            SDL_GamepadAxis axis = a == 0 ? SDL_GAMEPAD_AXIS_LEFTX
+                                   : a == 1 ? SDL_GAMEPAD_AXIS_LEFTY
+                                            : SDL_GAMEPAD_AXIS_RIGHTY;
+            float v = SDL_GetGamepadAxis(pad, axis) / 32767.0f;
             if (std::abs(v) > std::abs(axes[a])) axes[a] = v;
         }
     }
@@ -253,6 +258,9 @@ void NewFrame(float width, float height) {
     };
     stick(ImGuiKey_GamepadLStickLeft, ImGuiKey_GamepadLStickRight, axes[0]);
     stick(ImGuiKey_GamepadLStickUp, ImGuiKey_GamepadLStickDown, axes[1]);
+    // right stick Y is the panel's scroll wheel (menu.cpp reads the
+    // analog value); ImGui itself does not scroll with it
+    stick(ImGuiKey_GamepadRStickUp, ImGuiKey_GamepadRStickDown, axes[2]);
 }
 
 }  // namespace ui

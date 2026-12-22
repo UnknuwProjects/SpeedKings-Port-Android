@@ -43,14 +43,15 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 
@@ -102,6 +103,10 @@ public class LauncherActivity extends Activity {
     private TextView subtitle, statusPill, noteText, langButton;
     private Button playButton, pickButton, shareButton;
     private int statusKind; // 0 ready, 1 warning, 2 busy
+    private boolean isoReady; // a supported USA ISO is in the folder
+    // validation cache: path -> "length:mtime:result", so onResume does
+    // not re-hash the xbe every time the launcher comes forward
+    private final Map<String, String> isoCache = new HashMap<>();
 
     // update state
     private static final int UPD_NONE = 0, UPD_AVAILABLE = 1, UPD_DOWNLOADING = 2;
@@ -268,7 +273,7 @@ public class LauncherActivity extends Activity {
 
         statusPill = text("", 13.5f, GREEN, true);
         statusPill.setPadding(dp(14), dp(7), dp(14), dp(7));
-        statusPill.setSingleLine(true);
+        statusPill.setMaxLines(2);
         statusPill.setEllipsize(android.text.TextUtils.TruncateAt.END);
         col.addView(statusPill, topMargin(dp(10)));
 
@@ -290,8 +295,9 @@ public class LauncherActivity extends Activity {
                         "Tunggu salinan ISO selesai"));
                 return;
             }
-            if (!hasIso()) {
-                toast(L("Pick the ISO first", "Pilih ISO dulu"));
+            if (!isoReady) {
+                toast(L("Pick a valid Speed Kings (USA) ISO first",
+                        "Pilih ISO Speed Kings (USA) yang valid dulu"));
                 return;
             }
             Intent i = new Intent(this, MainActivity.class);
@@ -520,23 +526,59 @@ public class LauncherActivity extends Activity {
     private void refreshStatus() {
         if (statusPill == null || copying) return;
         File ready = readyIso();
+        isoReady = ready != null;
+        updatePlayButton();
         if (ready != null) {
-            setStatus(L("ISO ready • SpeedKings folder • " + mb(ready.length()),
-                        "ISO siap • folder SpeedKings • " + mb(ready.length())), 0);
+            setStatus(L("ISO ready \u2022 SpeedKings folder \u2022 " + mb(ready.length()),
+                        "ISO siap \u2022 folder SpeedKings \u2022 " + mb(ready.length())), 0);
             return;
         }
         File[] files = isoFiles();
         if (files.length > 0) {
-            // an .iso is there but empty or not an Xbox image: say so,
-            // a 0-byte leftover must not read as ready
-            setStatus(L("ISO not valid (" + mb(files[0].length())
-                            + ") • pick the ISO again",
-                        "ISO tidak valid (" + mb(files[0].length())
-                            + ") • pilih ISO lagi"), 1);
+            // an .iso is there but the native side would reject it: say
+            // exactly why here instead of booting to a black screen (#1)
+            setStatus(isoProblem(validateIso(files[0])), 1);
         } else {
-            setStatus(L("No ISO yet • tap PICK ISO",
-                        "Belum ada ISO • ketuk PILIH ISO"), 1);
+            setStatus(L("No ISO yet \u2022 tap PICK ISO",
+                        "Belum ada ISO \u2022 ketuk PILIH ISO"), 1);
         }
+    }
+
+    // MAIN only lights up for a supported ISO; while copying it stays off.
+    private void updatePlayButton() {
+        if (playButton == null) return;
+        boolean on = isoReady && !copying;
+        playButton.setEnabled(on);
+        playButton.setAlpha(on ? 1f : 0.45f);
+    }
+
+    // Why an ISO will not boot, in the player's words.
+    private String isoProblem(IsoValidator.Result r) {
+        switch (r) {
+            case WRONG_RELEASE:
+                return L("Wrong release ISO \u2014 use the Speed Kings (USA) Xbox disc",
+                         "ISO rilis lain \u2014 pakai Speed Kings (USA) Xbox");
+            case NO_XBE:
+                return L("ISO has no default.xbe \u2014 not Speed Kings (USA)",
+                         "ISO tanpa default.xbe \u2014 bukan Speed Kings (USA)");
+            case CORRUPT:
+                return L("ISO damaged or incomplete \u2014 copy the .iso again",
+                         "ISO rusak atau tidak lengkap \u2014 salin ulang file .iso");
+            default:
+                return L("Not an Xbox ISO \u2014 pick the extracted .iso",
+                         "Bukan ISO Xbox \u2014 pilih file .iso hasil ekstrak");
+        }
+    }
+
+    private IsoValidator.Result validateIso(File f) {
+        String stamp = f.length() + ":" + f.lastModified();
+        String cached = isoCache.get(f.getAbsolutePath());
+        if (cached != null && cached.startsWith(stamp + ":"))
+            return IsoValidator.Result.valueOf(
+                    cached.substring(stamp.length() + 1));
+        IsoValidator.Result r = IsoValidator.validate(f);
+        isoCache.put(f.getAbsolutePath(), stamp + ":" + r.name());
+        return r;
     }
 
     // ------------------------------------------------------------- update
@@ -918,32 +960,8 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    // An Xbox disc image carries the XDVDFS volume descriptor at sector 32
-    // of the game partition (offset 0 in an xiso, past the video partition
-    // in a full disc dump): the magic at +0 and again at +0x7EC. Pure
-    // java.io so the check is host-testable.
-    static boolean isXboxIso(File f) {
-        byte[] magic = "MICROSOFT*XBOX*MEDIA".getBytes(StandardCharsets.US_ASCII);
-        long[] partitions = {0, 0x18300000L};
-        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
-            long len = raf.length();
-            byte[] buf = new byte[magic.length];
-            for (long base : partitions) {
-                long volume = base + 32L * 2048;
-                if (len < volume + 0x7EC + magic.length) continue;
-                raf.seek(volume);
-                raf.readFully(buf);
-                if (!java.util.Arrays.equals(buf, magic)) continue;
-                raf.seek(volume + 0x7EC);
-                raf.readFully(buf);
-                if (java.util.Arrays.equals(buf, magic)) return true;
-            }
-        } catch (Exception e) {
-            return false;
-        }
-        return false;
-    }
-
+    // As strict as the native side: XDVDFS volume, root default.xbe, and
+    // its SHA-1 must be the supported USA release (see IsoValidator).
     private File[] isoFiles() {
         File[] files = new File(SHARED).listFiles(
                 (d, name) -> name.toLowerCase(Locale.US).endsWith(".iso"));
@@ -952,11 +970,9 @@ public class LauncherActivity extends Activity {
 
     private File readyIso() {
         for (File f : isoFiles())
-            if (f.length() > 0 && isXboxIso(f)) return f;
+            if (validateIso(f) == IsoValidator.Result.OK) return f;
         return null;
     }
-
-    private boolean hasIso() { return readyIso() != null; }
 
     private static String mb(long bytes) {
         return String.format(Locale.US, "%.0f MB", bytes / 1048576.0);
@@ -1004,7 +1020,7 @@ public class LauncherActivity extends Activity {
         copying = on;
         runOnUiThread(() -> {
             pickButton.setEnabled(!on);
-            playButton.setEnabled(!on);
+            updatePlayButton();
         });
     }
 
@@ -1026,12 +1042,12 @@ public class LauncherActivity extends Activity {
             try {
                 if (new File(path).getCanonicalPath()
                         .equals(dest.getCanonicalPath())) {
-                    if (isXboxIso(dest)) {
+                    IsoValidator.Result r = validateIso(dest);
+                    if (r == IsoValidator.Result.OK) {
                         toast(L("That ISO is already in place - tap PLAY",
                                 "ISO itu sudah di tempatnya - ketuk MAIN"));
                     } else {
-                        toast(L("That file is not a valid Xbox ISO - pick the extracted .iso",
-                                "File itu bukan ISO Xbox yang valid - pilih .iso hasil ekstrak"));
+                        toast(isoProblem(r));
                     }
                     refreshStatus();
                     return;
@@ -1076,14 +1092,15 @@ public class LauncherActivity extends Activity {
                     fos.flush();
                     fos.getFD().sync();
                 }
-                if (!isXboxIso(part)) {
+                IsoValidator.Result picked = IsoValidator.validate(part);
+                if (picked != IsoValidator.Result.OK) {
                     part.delete();
                     runOnUiThread(() -> {
                         setCopying(false);
-                        setStatus(L("Not an Xbox ISO - pick the extracted .iso",
-                                    "Bukan ISO Xbox - pilih file .iso hasil ekstrak"), 1);
-                        toast(L("Not an Xbox ISO - nothing was copied",
-                                "Bukan ISO Xbox - tidak ada yang disalin"));
+                        // the old ISO (if any) is untouched; refreshStatus
+                        // re-reads the folder and keeps MAIN honest
+                        refreshStatus();
+                        toast(isoProblem(picked));
                     });
                     return;
                 }

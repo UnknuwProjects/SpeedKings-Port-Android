@@ -3,13 +3,13 @@
 # Speed Kings — Android
 
 Unofficial Android port of **Speed Kings** (original Xbox, USA, 2003),
-statically recompiled to ARM64. Latest release: **1.0.1**.
+statically recompiled to ARM64. Latest release: **1.0.2**.
 
 > [!NOTE]
 > No game data is included. You bring your own legally acquired
 > Speed Kings (USA) Xbox ISO; the port reads it from your phone storage.
 
-[![Download](https://img.shields.io/badge/Download-1.0.1_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
+[![Download](https://img.shields.io/badge/Download-1.0.2_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 ## ✨ Features
 

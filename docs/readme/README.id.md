@@ -3,13 +3,13 @@
 # Speed Kings — Android
 
 Port Android tidak resmi **Speed Kings** (Xbox original, USA, 2003),
-di-recompile statis ke ARM64. Rilis terbaru: **1.0.1**.
+di-recompile statis ke ARM64. Rilis terbaru: **1.0.2**.
 
 > [!NOTE]
 > Data game tidak disertakan. Siapkan ISO Speed Kings (USA) Xbox
 > milikmu sendiri; port ini membacanya dari penyimpanan HP-mu.
 
-[![Download](https://img.shields.io/badge/Download-1.0.1_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](../../README.md#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](../../README.md#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](../../LICENSE)
+[![Download](https://img.shields.io/badge/Download-1.0.2_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](../../README.md#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](../../README.md#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](../../LICENSE)
 
 ## ✨ Fitur
 

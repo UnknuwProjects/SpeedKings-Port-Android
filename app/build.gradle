@@ -28,9 +28,9 @@ android {
         minSdk 29
         targetSdk 36
         // -PversionCode=<n> -PversionName=<name>: a release build sets them from its tag
-        versionCode project.hasProperty("versionCode") ? project.versionCode.toInteger() : 175
-        versionName project.hasProperty("versionName") ? project.versionName : "1.0.1"
-        manifestPlaceholders = [appLabel: "Speed Kings"]
+        versionCode project.hasProperty("versionCode") ? project.versionCode.toInteger() : 176
+        versionName project.hasProperty("versionName") ? project.versionName : "1.0.2"
+        manifestPlaceholders = [appLabel: project.hasProperty("appLabel") ? project.appLabel : "Speed Kings"]
         // -PportVariantB: a second, side-by-side install for one-phone
         // online tests (Connor's ask, 2026-11-27). Its own package and
         // label, its own log file (the native side reads the define);
