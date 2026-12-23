@@ -20,6 +20,7 @@ final class UpdateLogic {
         String apkUrl = "";     // browser_download_url of the chosen .apk
         String apkName = "";
         long apkSize = -1;
+        long versionCode = -1;  // from the notes when stated, else -1
     }
 
     // "v1.0.1" -> "1.0.1"; anything else is returned trimmed as-is.
@@ -72,6 +73,71 @@ final class UpdateLogic {
         return compareVersions(releaseVersion, currentVersion) > 0;
     }
 
+    // versionCode of the public releases shipped before the notes started
+    // stating it. Beta builds carry a higher versionCode than the public
+    // release they are based on (0.1.78 = vc181 over 1.0.2 = vc176), so a
+    // plain version-name comparison wrongly offers that release as new.
+    static long knownPublicVersionCode(String version) {
+        switch (stripV(version == null ? "" : version)) {
+            case "1.0.0": return 173;
+            case "1.0.1": return 175;
+            case "1.0.2": return 176;
+            default: return -1;
+        }
+    }
+
+    // "versionCode: 183", "versionCode 183" or "vc183" in the release
+    // notes; -1 when the notes do not state one.
+    static long parseVersionCode(String notes) {
+        if (notes == null) return -1;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "(?i)(?:version\\s*code|\\bvc)\\s*[:=]?\\s*(\\d{2,})")
+                .matcher(notes);
+        if (!m.find()) return -1;
+        try {
+            return Long.parseLong(m.group(1));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    // Is this release actually newer than the installed build? The
+    // versionCode decides whenever it is known, because Android will
+    // refuse anything that is not higher anyway. A beta (0.x) is only
+    // offered a release whose versionCode is proven higher; a public
+    // build falls back to the version name for releases that do not
+    // state a versionCode yet.
+    static boolean isUpdateNewer(Release release, String currentVersion,
+                                 long currentVersionCode) {
+        if (release == null) return false;
+        long releaseCode = release.versionCode > 0
+                ? release.versionCode
+                : knownPublicVersionCode(release.version);
+        if (releaseCode > 0 && currentVersionCode > 0)
+            return releaseCode > currentVersionCode;
+        if (isBeta(currentVersion)) return false;
+        return isNewer(release.version, currentVersion);
+    }
+
+    static final int OFFER_NONE = 0, OFFER_INSTALL = 1, OFFER_INFO = 2;
+
+    // What the launcher may do with the latest public release. A beta
+    // still shows the pill for an older public release so its placement
+    // can be checked, but that pill is information only: tapping it must
+    // never download or install a downgrade.
+    static int updateOffer(Release release, String currentVersion,
+                           long currentVersionCode) {
+        if (release == null) return OFFER_NONE;
+        if (isUpdateNewer(release, currentVersion, currentVersionCode))
+            return OFFER_INSTALL;
+        return isBeta(currentVersion) ? OFFER_INFO : OFFER_NONE;
+    }
+
+    private static boolean isBeta(String version) {
+        int[] p = parts(version == null ? "" : version);
+        return p.length > 0 && p[0] == 0;
+    }
+
     // Parse the GitHub releases/latest JSON. Returns null when the body is
     // not a release (404 {"message":"Not Found"}, rate limit, garbage) or
     // when it carries no downloadable .apk asset. Among .apk assets a
@@ -87,6 +153,7 @@ final class UpdateLogic {
         r.name = name != null ? name : tag;
         String body = jsonString(json, "body");
         r.notes = body != null ? body : "";
+        r.versionCode = parseVersionCode(r.notes);
 
         // walk the assets array object by object
         int assetsAt = json.indexOf("\"assets\"");

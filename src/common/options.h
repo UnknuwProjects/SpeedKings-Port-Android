@@ -62,6 +62,7 @@ struct Options {
     bool invert_camera_y = false;  // stick, the touch drag, the mouse and the camera keys
     uint32_t pad_deadzone = 10;  // stick deadzone, percent (panel Kontrol)
     bool pad_rumble = true;      // gamepad vibration on/off (panel Kontrol)
+    bool pad_panel = true;       // L3+R3 / Back+Start opens panel (panel Kontrol)
     uint32_t pad_rumble_strength = 100;  // rumble intensity, percent
     uint32_t pad_sens = 100;       // the analog sticks' sensitivity, percent (the pad's two
                                    // sticks and the touch stick)
@@ -116,6 +117,12 @@ struct Options {
                                    // controls take the first port nobody claimed
     uint32_t kb_player = 1;        // which player the keyboard and mouse play as (1 or 2)
     bool touch_controls = true;  // on-screen racing controls (native/touch.cpp)
+#ifdef PORT_VARIANT_BETA
+    uint32_t touch_skin = 1;     // tester beta defaults to the Pony skin
+#else
+    uint32_t touch_skin = 0;     // button skin (panel Kontrol, common/skin_logic.h):
+#endif
+                                 // 0 Bawaan vector, 1 Pony contributor artwork
     uint32_t steer_mode = 0;     // primary steer (panel Kontrol, common/steer_logic.h):
                                  // 0 Tombol KIRI/KANAN, 1 Analog stick sentuh
     bool gyro_assist = false;    // gyro: tilt adds on top of the primary

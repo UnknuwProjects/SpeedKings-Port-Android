@@ -35,7 +35,9 @@
 #include "common/bloom_skip.h"
 #include "common/fullscreen_quad.h"
 #include "common/gpu_info.h"
+#include "common/bark_logic.h"
 #include "common/orange157.h"
+#include "common/skin_logic.h"
 #include "common/tex_identity.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
@@ -44,6 +46,7 @@
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "host.h"
+#include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "vk_shader.h"
@@ -2260,10 +2263,10 @@ bool VulkanBackend::CreateFixedImages() {
 bool VulkanBackend::InitUi() {
     // one set for the font atlas plus one per touch sprite (section 49: 31)
     // and headroom - AddTexture aborts the process when the pool runs dry
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    pi.maxSets = 48;
+    pi.maxSets = 64;
     pi.poolSizeCount = 1;
     pi.pPoolSizes = &ps;
     if (vkCreateDescriptorPool(dev_, &pi, nullptr, &ui_pool_) != VK_SUCCESS) return false;
@@ -2307,36 +2310,90 @@ void VulkanBackend::LoadUiImages() {
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(dev_, &si, nullptr, &g_ui_sampler) != VK_SUCCESS) return;
-    static const char* kNames[] = {
-        "a",     "a_p",     "b",       "b_p",       "x",         "x_p",     "y",       "y_p",
-        "lt",    "lt_p",    "rt",      "rt_p",      "white",     "white_p", "black",   "black_p",
-        "back",  "back_p",  "start",   "start_p",   "dpad_up",   "dpad_up_p",
-        "dpad_down", "dpad_down_p", "dpad_left", "dpad_left_p", "dpad_right", "dpad_right_p",
-        "stick_base", "knob", "knob_p",
+    auto reg = [&](const char* name, std::vector<uint8_t> pixels, uint32_t w, uint32_t h) {
+        UiTex& t = g_ui_tex[name];
+        t.pixels = std::move(pixels);
+        if (!CreateImage(t.img, VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, 1,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_VIEW_TYPE_2D, false))
+            return false;
+        t.set = ImGui_ImplVulkan_AddTexture(g_ui_sampler, t.img.view,
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        return t.set != VK_NULL_HANDLE;
     };
-    int loaded = 0;
-    for (const char* name : kNames) {
-        char path[64];
-        std::snprintf(path, sizeof(path), "touch/%s.png", name);
+    auto load_png = [&](const char* key, const char* path) {
         size_t size = 0;
         void* data = SDL_LoadFile(path, &size);
-        if (!data) continue;
+        if (!data) return false;
         int w = 0, h = 0;
         stbi_uc* px = stbi_load_from_memory((const stbi_uc*)data, int(size), &w, &h, nullptr, 4);
         SDL_free(data);
-        if (!px) continue;
-        UiTex& t = g_ui_tex[name];
-        t.pixels.assign(px, px + size_t(w) * h * 4);
+        if (!px) return false;
+        std::vector<uint8_t> pixels(px, px + size_t(w) * h * 4);
         stbi_image_free(px);
-        if (!CreateImage(t.img, VK_FORMAT_R8G8B8A8_UNORM, uint32_t(w), uint32_t(h), 1, 1, 1,
-                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                         VK_IMAGE_VIEW_TYPE_2D, false))
-            continue;
-        t.set = ImGui_ImplVulkan_AddTexture(g_ui_sampler, t.img.view,
-                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (t.set) loaded++;
+        return reg(key, std::move(pixels), uint32_t(w), uint32_t(h));
+    };
+    int loaded = 0, wanted = 0;
+    // Pony skin (0.1.74): contributor PNGs in assets/skin/pony, one
+    // per spot plus pressed variants and the analog knob. A missing
+    // sprite falls back to the drawn button for that spot.
+    for (const char* key : game::skin::kPonyKey) {
+        char path[96];
+        std::snprintf(path, sizeof(path), "skin/pony/%s.png", key);
+        wanted++;
+        if (load_png(key, path)) loaded++;
+        char pressed[64];
+        std::snprintf(pressed, sizeof(pressed), "%s_tekan", key);
+        std::snprintf(path, sizeof(path), "skin/pony/%s.png", pressed);
+        load_png(pressed, path);  // optional, not counted
     }
-    LOGI("vulkan: touch artwork: %d of %d sprites loaded", loaded, int(std::size(kNames)));
+    wanted++;
+    if (load_png("analog-knob", "skin/pony/analog-knob.png")) loaded++;
+    load_png("analog-knob_tekan", "skin/pony/analog-knob_tekan.png");
+    LOGR("vulkan: pony skin: %d of %d sprites loaded", loaded, wanted);
+
+    // Panel artwork from the player's own disc (0.1.74): SK.bah is
+    // the Bark index, SK.bad the data; only the wanted entries are
+    // read, decoded on the CPU (common/bark_logic.h). Nothing game
+    // is bundled; any failure leaves the panel on its drawn style.
+    std::vector<uint8_t> bah;
+    const kernel::Disc* disc = kernel::MountedDisc();
+    const kernel::Disc::Entry* bad_entry = nullptr;
+    if (disc) {
+        disc->Load("SK.bah", bah);
+        bad_entry = disc->Find("SK.bad");
+    }
+    if (bah.empty()) {  // extracted files beside the ISO folder
+        std::ifstream f(std::string(host::kShared) + "/SK.bah", std::ios::binary);
+        if (f) bah.assign(std::istreambuf_iterator<char>(f), {});
+    }
+    int panel = 0;
+    if (!bah.empty()) {
+        struct Want { const char* key; const char* bog; };
+        for (Want want : {Want{"panel_bg", "background.bog"},
+                          Want{"panel_logo", "splashlogo.bog"},
+                          Want{"panel_scene", "Menuscreen2.bog"}}) {
+            game::bark::Entry e;
+            if (!game::bark::Find(bah.data(), bah.size(), want.bog, e)) continue;
+            std::vector<uint8_t> stored(e.stored);
+            bool read = false;
+            if (disc && bad_entry)
+                read = disc->Read(*bad_entry, e.offset, stored.data(), e.stored) == e.stored;
+            if (!read) {
+                std::ifstream f(std::string(host::kShared) + "/SK.bad", std::ios::binary);
+                if (f) {
+                    f.seekg(e.offset);
+                    read = bool(f.read(reinterpret_cast<char*>(stored.data()), e.stored));
+                }
+            }
+            std::vector<uint8_t> raw, rgba;
+            uint32_t w = 0, h = 0;
+            if (read && game::bark::Decompress(stored.data(), stored.size(), e.raw, raw) &&
+                game::bark::DecodeBog(raw, rgba, w, h) && reg(want.key, std::move(rgba), w, h))
+                panel++;
+        }
+    }
+    LOGR("vulkan: panel artwork from disc: %d of 3 loaded", panel);
 }
 
 void VulkanBackend::UploadUiImages() {
@@ -4797,7 +4854,11 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
 void VulkanBackend::RenderUi() {
     if (!ui_) return;
     std::lock_guard lock(app::UiLock());
-    UploadUiImages();
+    // UploadUiImages must NOT run here: RenderUi is inside the swap
+    // render pass, and the Pony skin's sprites total more than the
+    // 32 MB upload ring, so Upload flushed with Submit(true) mid
+    // render pass and the Mali driver crashed (0.1.74 FC, fault
+    // 0x38). PresentImpl uploads before DrawFrame opens the pass.
     ImGui_ImplVulkan_NewFrame();
     ui::NewFrame(float(swap_extent_.width), float(swap_extent_.height));
     ImGui::NewFrame();
@@ -4925,6 +4986,14 @@ void VulkanBackend::PresentImpl(const Surface& front, bool overlay_tick) {
     // re-uploading it paints black over the card (0.1.63)
     if (t && !overlay_tick && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
+    // UI sprites upload here, before DrawFrame opens the swap render
+    // pass: copy/barrier commands are illegal inside it, and a full
+    // upload ring flushes with Submit(true), which ends the command
+    // buffer (0.1.74 FC root: Pony sprites > 32 MB ring)
+    if (ui_) {
+        std::lock_guard lock(app::UiLock());
+        UploadUiImages();
+    }
     // A sub-60 FPS cap is a display cap (section 117): the guest still
     // simulates and renders every frame at its native 60 Hz (Pace
     // holds the loop there), but only every Nth frame is composed and

@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "common/spin_trace.h"
+#include "common/ui_tick.h"
 #include "core/log.h"
 
 namespace watchdog {
@@ -91,6 +92,14 @@ void Monitor() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         if (!g_have_thread.load(std::memory_order_acquire)) continue;
+        // panel/editor pause (0.1.78): no frames is the point, not
+        // a stall. Keep the beat fresh so a real hang right after
+        // resume still gets its full 3 s before sampling.
+        if (game::UiActive()) {
+            g_last_beat_ms.store(NowMs(), std::memory_order_release);
+            g_reported.store(false, std::memory_order_release);
+            continue;
+        }
         const int64_t last = g_last_beat_ms.load(std::memory_order_acquire);
         if (!last) continue;
         // 3 s, tightened in section 202: the first field use was

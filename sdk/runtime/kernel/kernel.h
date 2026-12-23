@@ -165,6 +165,12 @@ ThreadRef CurrentRef();
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn);
 void RunDpcs(X86Context& ctx);
 void InitKernelData();
+// 0.1.78: while the settings panel/editor/calibration pauses the
+// guest, its monotonic clock (KeTickCount, KeQueryInterruptTime,
+// KeQueryPerformanceCounter) stands still too, so timers do not
+// jump by the time the UI was open. Wall-clock system time is
+// untouched.
+void SetGuestClockPaused(bool paused);
 void LogGuestStack(X86Context& ctx, int words);
 X86Context& CurrentContext();
 ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_routine, uint32_t start_routine,

@@ -5,6 +5,7 @@
 #include <ctime>
 
 #include "app/app.h"
+#include "common/pause_logic.h"
 #include "kernel/crypto.h"
 #include "kernel/exports.h"
 #include "xbe/xbe.h"
@@ -67,13 +68,33 @@ void PutSystemTime(uint32_t va, uint64_t t) {
     W32(va + 4, uint32_t(t >> 32));
 }
 
+// Guest monotonic clock, pausable (0.1.78): raw steady time with
+// the spans the settings UI held the guest removed, so a timer
+// read across a panel visit sees no jump.
+std::mutex g_clock_lock;
+game::pause::GuestClock g_guest_clock;
+const std::chrono::steady_clock::time_point g_clock_start = std::chrono::steady_clock::now();
+
+int64_t RawClockNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now() - g_clock_start)
+        .count();
+}
+int64_t GuestClockNs() {
+    std::lock_guard lock(g_clock_lock);
+    return g_guest_clock.Adjust(RawClockNs());
+}
+
 uint64_t InterruptTime() {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    return uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count() / 100);
+    return uint64_t(GuestClockNs() / 100);
 }
 
 }  // namespace
+
+void SetGuestClockPaused(bool paused) {
+    std::lock_guard lock(g_clock_lock);
+    g_guest_clock.SetPaused(paused, RawClockNs());
+}
 
 uint32_t g_tick_count_va = 0;
 uint32_t g_launch_data_page_va = 0;
@@ -104,10 +125,8 @@ void InitKernelData() {
     W32(DataAddress(157), 10000);  // 1 ms in 100 ns units
     // the start of the clock
     std::thread([] {
-        auto start = std::chrono::steady_clock::now();
         for (;;) {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-            W32(g_tick_count_va, uint32_t(ms));
+            W32(g_tick_count_va, uint32_t(GuestClockNs() / 1000000));
             PutSystemTime(DataAddress(120), InterruptTime());
             PutSystemTime(DataAddress(154), uint64_t(Now100ns()));
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -236,9 +255,7 @@ KERNEL_EXPORT(228, NtSetSystemTime, 2) {
 constexpr uint64_t kPerfFrequency = 3375000;
 
 KERNEL_EXPORT(126, KeQueryPerformanceCounter, 0) {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    uint64_t ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
+    uint64_t ns = uint64_t(GuestClockNs());
     uint64_t v = ns / 1000000000ull * kPerfFrequency + ns % 1000000000ull * kPerfFrequency / 1000000000ull;
     ctx.edx = uint32_t(v >> 32);
     return uint32_t(v);

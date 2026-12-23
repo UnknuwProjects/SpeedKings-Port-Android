@@ -13,6 +13,7 @@
 
 #include "common/controls.h"
 #include "common/options.h"
+#include "common/pad_panel_logic.h"
 #include "common/text_input.h"
 #include "core/log.h"
 #include "host.h"
@@ -210,6 +211,39 @@ void NewFrame(float width, float height) {
     // page polls the devices itself): the press being captured must not also drive
     // the panel.
     static bool fed = false;
+    // Panel combo while the UI is up (0.1.78): the guest is paused
+    // in Pace, so input::Poll - the combo's usual watcher - never
+    // runs and L3+R3 / Back+Start could not close the panel. This
+    // feed runs on every re-present tick, so it watches here, on
+    // the shared edge state Poll uses. A listening binding capture
+    // still gets its press: the edge updates, nothing toggles.
+    if (game::Opt().panel_open || controls::LayoutEdit()) {
+        bool both = false;
+        for (int i = 0; i < count; i++) {
+            SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
+            if (!pad) pad = SDL_OpenGamepad(ids[i]);
+            if (!pad) continue;
+            auto src_down = [&](int s) {
+                if (s == controls::kPadTrigL)
+                    return SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000;
+                if (s == controls::kPadTrigR)
+                    return SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000;
+                return s >= 0 && s <= controls::kPadButtonMax &&
+                       SDL_GetGamepadButton(pad, SDL_GamepadButton(s));
+            };
+            const controls::Profile& prof = controls::Prof();
+            both = both || (src_down(prof.pad[controls::kL3]) &&
+                            src_down(prof.pad[controls::kR3])) ||
+                   (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK) &&
+                    SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK)) ||
+                   (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) &&
+                    SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START));
+        }
+        const bool enabled =
+            game::Opt().pad_panel && controls::CaptureAction() < 0;
+        if (game::padpanel::ComboEdge(enabled, both))
+            game::Opt().panel_toggle = true;
+    }
     if (!game::Opt().panel_open || controls::CaptureAction() >= 0) {
         if (fed) {
             for (const Map& m : kMap) io.AddKeyEvent(m.key, false);

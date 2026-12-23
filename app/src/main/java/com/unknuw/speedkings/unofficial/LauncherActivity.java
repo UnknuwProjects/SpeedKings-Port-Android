@@ -62,8 +62,8 @@ import java.util.Set;
 // Layout (approved preview 0.1.57): the sunset and cover photos crossfade
 // behind a dark left/bottom gradient, one left column carries everything -
 // red accent, SPEED / KINGS, version, ISO status pill, the big red MAIN,
-// PILIH ISO + BAGIKAN LOG side by side, and the update pill when a newer
-// release exists. Port by - UnknuwProjects sits bottom left.
+// PILIH ISO + BAGIKAN LOG side by side. The update pill sits bottom right,
+// above the language pill, clear of Port by - UnknuwProjects at bottom left.
 //
 // The ISO copy never writes the destination directly: it goes to a .part
 // file first and is renamed over the ISO only after the whole copy
@@ -109,7 +109,8 @@ public class LauncherActivity extends Activity {
     private final Map<String, String> isoCache = new HashMap<>();
 
     // update state
-    private static final int UPD_NONE = 0, UPD_AVAILABLE = 1, UPD_DOWNLOADING = 2;
+    private static final int UPD_NONE = 0, UPD_AVAILABLE = 1,
+            UPD_DOWNLOADING = 2, UPD_INFO = 3;
     private int updateState = UPD_NONE;
     private UpdateLogic.Release pendingRelease;
     private LinearLayout updatePill;
@@ -189,6 +190,15 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    private long appVersionCode() {
+        try {
+            return getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).getLongVersionCode();
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     // ---------------------------------------------------------------- UI
 
     private void buildUi() {
@@ -207,6 +217,21 @@ public class LauncherActivity extends Activity {
 
         root.addView(buildColumn());
         root.addView(buildBottomBar());
+
+        // Update pill: bottom right, stacked above the language pill.
+        // The bottom bar is 56dp tall with the language pill at its base,
+        // so a 64dp bottom margin clears it with a small gap.
+        updatePill = buildUpdatePill();
+        updatePill.setVisibility(View.GONE);
+        int widthPx = getResources().getDisplayMetrics().widthPixels;
+        FrameLayout.LayoutParams updLp = new FrameLayout.LayoutParams(
+                Math.min(dp(380), (int) (widthPx * 0.42f)),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.END);
+        updLp.bottomMargin = dp(64);
+        updLp.rightMargin = dp(28);
+        root.addView(updatePill, updLp);
+
         whatsNewOverlay = buildWhatsNew();
         whatsNewOverlay.setVisibility(View.GONE);
         root.addView(whatsNewOverlay, matchParent());
@@ -329,14 +354,6 @@ public class LauncherActivity extends Activity {
 
         noteText = text("", 13, Color.argb(220, 255, 255, 255), false);
         col.addView(noteText, topMargin(dp(12)));
-
-        updatePill = buildUpdatePill();
-        updatePill.setVisibility(View.GONE);
-        LinearLayout.LayoutParams updLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        updLp.topMargin = dp(12);
-        col.addView(updatePill, updLp);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
@@ -593,7 +610,8 @@ public class LauncherActivity extends Activity {
         bg.setStroke(Math.max(1, dp(1.2f)), RED);
         pill.setBackground(bg);
         pill.setOnClickListener(v -> {
-            if (updateState == UPD_AVAILABLE) showWhatsNew();
+            if (updateState == UPD_AVAILABLE || updateState == UPD_INFO)
+                showWhatsNew();
         });
 
         updateTitle = text("", 17, Color.WHITE, true);
@@ -631,6 +649,13 @@ public class LauncherActivity extends Activity {
             updateSub.setText(L("Tap to download & install",
                                 "Ketuk untuk download & pasang"));
             updateBar.setVisibility(View.GONE);
+        } else if (updateState == UPD_INFO) {
+            updateTitle.setText(L("Public release  •  ",
+                                  "Rilis publik  •  ")
+                    + pendingRelease.version);
+            updateSub.setText(L("This beta is newer — tap for info",
+                                "Beta ini lebih baru — ketuk untuk info"));
+            updateBar.setVisibility(View.GONE);
         }
         // while downloading the progress callback owns the texts
     }
@@ -639,6 +664,9 @@ public class LauncherActivity extends Activity {
     // yet (404), offline, rate limited, no .apk asset, not newer - simply
     // leaves the pill hidden.
     private void checkForUpdate() {
+        // the .beta side-by-side build never offers the public APK:
+        // different package, so it could only confuse or fail install
+        if (getPackageName().endsWith(".beta")) return;
         new Thread(() -> {
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(
@@ -659,11 +687,14 @@ public class LauncherActivity extends Activity {
                 }
                 UpdateLogic.Release release = UpdateLogic.parseLatestRelease(json);
                 if (release == null) return;
-                if (!UpdateLogic.isNewer(release.version, appVersion())) return;
+                int offer = UpdateLogic.updateOffer(release, appVersion(),
+                        appVersionCode());
+                if (offer == UpdateLogic.OFFER_NONE) return;
                 runOnUiThread(() -> {
                     if (updateState != UPD_NONE) return;
                     pendingRelease = release;
-                    updateState = UPD_AVAILABLE;
+                    updateState = offer == UpdateLogic.OFFER_INSTALL
+                            ? UPD_AVAILABLE : UPD_INFO;
                     renderUpdatePill();
                 });
             } catch (Exception e) {
@@ -738,9 +769,17 @@ public class LauncherActivity extends Activity {
 
     private void renderWhatsNew() {
         if (whatsNewTitle == null) return;
-        whatsNewTitle.setText(L("What's new", "Versi baru tersedia"));
-        whatsNewDownload.setText(L("Download & install", "Download & Pasang"));
-        whatsNewLater.setText(L("Later", "Nanti"));
+        boolean infoOnly = updateState == UPD_INFO;
+        whatsNewTitle.setText(infoOnly
+                ? L("Release info", "Info rilis")
+                : L("What's new", "Versi baru tersedia"));
+        whatsNewDownload.setText(infoOnly
+                ? L("This beta is newer", "Beta ini lebih baru")
+                : L("Download & install", "Download & Pasang"));
+        whatsNewDownload.setEnabled(!infoOnly);
+        whatsNewDownload.setAlpha(infoOnly ? 0.45f : 1f);
+        whatsNewLater.setText(infoOnly
+                ? L("Close", "Tutup") : L("Later", "Nanti"));
         if (pendingRelease != null) {
             whatsNewVersion.setText(L("Version ", "Versi ")
                     + pendingRelease.version
@@ -760,7 +799,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void downloadUpdate() {
-        if (pendingRelease == null || updateState == UPD_DOWNLOADING) return;
+        if (pendingRelease == null || updateState != UPD_AVAILABLE) return;
         final UpdateLogic.Release release = pendingRelease;
         updateState = UPD_DOWNLOADING;
         updatePill.setVisibility(View.VISIBLE);
@@ -907,7 +946,7 @@ public class LauncherActivity extends Activity {
     private void launchInstaller(File apk) {
         try {
             Uri uri = FileProvider.getUriForFile(this,
-                    "com.unknuw.speedkings.unofficial.fileprovider", apk);
+                    getPackageName() + ".fileprovider", apk);
             Intent i = new Intent(Intent.ACTION_VIEW);
             i.setDataAndType(uri, "application/vnd.android.package-archive");
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -949,7 +988,7 @@ public class LauncherActivity extends Activity {
                 while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
             }
             Uri uri = FileProvider.getUriForFile(this,
-                    "com.unknuw.speedkings.unofficial.fileprovider", out);
+                    getPackageName() + ".fileprovider", out);
             Intent i = new Intent(Intent.ACTION_SEND);
             i.setType("text/plain");
             i.putExtra(Intent.EXTRA_STREAM, uri);

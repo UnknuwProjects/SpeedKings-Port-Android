@@ -4,12 +4,33 @@
 // when the touch buttons show. The panel itself is ImGui navigation
 // (native/ui.cpp feeds the pad); this is only the arithmetic around it.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace game {
 namespace padpanel {
 
 inline constexpr int kTabCount = 5;  // Cheat/Bahasa/Grafis/Rasio/Kontrol
+
+// Panel combo edge: only when enabled in Kontrol.
+inline bool ComboTogglesPanel(bool enabled, bool both, bool was_both) {
+    return enabled && both && !was_both;
+}
+
+// The combo is watched from two places since 0.1.78: input::Poll on
+// the guest thread (panel closed, game running) and the UI feed on
+// the render thread (panel/editor up, guest paused in Pace, Poll
+// never runs). One shared edge state, or the press that closes the
+// panel from the UI feed reopens it the moment the guest resumes
+// and Poll sees the combo still held with a stale was_both.
+inline std::atomic<bool>& ComboWasBoth() {
+    static std::atomic<bool> was{false};
+    return was;
+}
+inline bool ComboEdge(bool enabled, bool both) {
+    const bool was = ComboWasBoth().exchange(both);
+    return ComboTogglesPanel(enabled, both, was);
+}
 
 // L1/R1 move one tab, wrapping at both ends.
 inline int CycleTab(int tab, int dir) {

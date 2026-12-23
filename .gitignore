@@ -1,5 +1,8 @@
 # game files: bring your own legally acquired copy
 assets/
+!app/src/main/assets/
+!app/src/main/assets/skin/
+!app/src/main/assets/skin/**
 *.xbe
 *.iso
 # fetched dependencies

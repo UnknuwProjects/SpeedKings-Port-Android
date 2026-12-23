@@ -17,7 +17,7 @@ namespace controls {
 // slots, 16..19 are the steer/lean directions a player may also put on gamepad
 // buttons (the left stick always steers too), 20..23 are unused camera slots kept
 // so the saved format stays stable. Speed Kings' functions: GAS = kA, SERANG = kB,
-// REM = kX, REBAH = kY, BOOST = kWhite, TRIK = kLT, SLIDE = kRT, KAMERA = kBack,
+// REM = kX, SLIDE = kY, BOOST = kWhite, TRIK = kLT, SKID = kRT, KAMERA = kBack,
 // PAUSE = kStart, CONDONG/WHEELIE = kDUp/kDDown, menu left/right = kDLeft/kDRight.
 enum Action : int {
     kDUp = 0, kDDown, kDLeft, kDRight, kStart, kBack, kL3, kR3,
@@ -62,9 +62,9 @@ inline constexpr SpotDef kSpotDefs[kSpotCount] = {
     // both sides, mirroring the REM/GAS midpoint). Upper buttons sit
     // in the editor arrangement, all one size, paired across the
     // centre, editor-screenshot arrangement: CONDONG<->BOOST top,
-    // MENU KIRI/KANAN<->SLIDE/REBAH (SLIDE right of REBAH), and
+    // MENU KIRI/KANAN<->SKID/SLIDE (SKID right of SLIDE), and
     // WHEELIE+KAMERA<->SERANG+TRIK on one row (KAMERA right of
-    // WHEELIE below the D-pad, TRIK left of SERANG below REBAH).
+    // WHEELIE below the D-pad, TRIK left of SERANG below SLIDE).
     // PAUSE/GYRO dead centre. KAMERA a touch smaller than the
     // other upper buttons (Connor 2026-12-21).
     {"KIRI",    "LEFT",    0.082f, 0.845f, 0.140f},
@@ -72,8 +72,8 @@ inline constexpr SpotDef kSpotDefs[kSpotCount] = {
     {"GAS",     "GAS",     0.918f, 0.845f, 0.140f},
     {"REM",     "BRAKE",   0.760f, 0.845f, 0.140f},
     {"SERANG",  "ATTACK",  0.908f, 0.580f, 0.062f},
-    {"SLIDE",   "SLIDE",   0.960f, 0.440f, 0.062f},
-    {"REBAH",   "DUCK",    0.856f, 0.440f, 0.062f},
+    {"SKID",    "SKID",    0.960f, 0.440f, 0.062f},
+    {"SLIDE",   "SLIDE",   0.856f, 0.440f, 0.062f},
     {"BOOST",   "BOOST",   0.908f, 0.300f, 0.062f},
     {"TRIK",    "TRICK",   0.804f, 0.580f, 0.062f},
     {"CONDONG", "LEAN FWD", 0.092f, 0.300f, 0.062f},

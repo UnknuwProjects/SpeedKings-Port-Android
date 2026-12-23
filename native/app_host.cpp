@@ -25,7 +25,9 @@
 #include "common/options.h"
 #include "common/controls.h"
 #include "common/settings_migration.h"
+#include "common/ui_tick.h"
 #include "core/log.h"
+#include "kernel/kernel.h"
 #include "image_symbols.h"
 
 namespace app {
@@ -351,12 +353,34 @@ uint32_t EffectiveFpsCap() {
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
+    static clock::time_point work_start{};
+    // Pause while interactive UI is up (0.1.78): panel, layout
+    // editor and gyro calibration hold the guest here, after its
+    // present and before the next simulation step, so the race
+    // stands still behind the panel. The UI keeps redrawing from
+    // the re-present tick (ui_tick.h), the guest clock freezes
+    // with the guest, and audio fades out in the pump. On close,
+    // pacing and the work-time sample restart from now: no burst
+    // of catch-up frames, no synthetic long frame feeding dynres.
+    if (game::UiActive()) {
+        const auto pause_start = clock::now();
+        kernel::SetGuestClockPaused(true);
+        LOGR("pause: panel/editor open, game paused");
+        while (game::UiActive())
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        kernel::SetGuestClockPaused(false);
+        const double held =
+            std::chrono::duration<double>(clock::now() - pause_start).count();
+        LOGR("pause: resumed after %.1f s", held);
+        next = clock::now();
+        work_start = clock::now();
+        return;
+    }
     // dynamic resolution (section 222): the work time of the frame
     // that just finished - from the end of the last Pace to this
     // entry, so the pacing sleep itself never counts as headroom -
     // feeds a slow average; every 45 frames the effective percent
     // steps 5 points toward holding the frame budget
-    static clock::time_point work_start{};
     static double work_ema_ms = 0.0;
     static uint32_t dyn_frames = 0;
     {

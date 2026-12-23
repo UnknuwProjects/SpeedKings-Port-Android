@@ -9,7 +9,9 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "app/app.h"
 #include "common/aspect.h"
@@ -20,8 +22,10 @@
 #include "common/meter.h"
 #include "common/options.h"
 #include "common/pad_panel_logic.h"
+#include "common/panel_focus_logic.h"
 #include "common/panel_gestures.h"
 #include "common/save_button_logic.h"
+#include "common/skin_logic.h"
 #include "common/stats.h"
 #include "common/ui_tick.h"
 #include "game/cheats.h"
@@ -36,7 +40,101 @@ bool g_open = false;
 int g_tab = 0;  // Cheat/Bahasa/Grafis/Rasio/Kontrol
 gestures::DragScroll g_scroll;  // drag-the-text scrolling, panel_gestures.h
 bool g_scroll_top = false;      // tab just changed: rows start at the top
-bool g_nav_focus = false;       // gamepad: focus the tab on open/tab switch
+// Per-setting gamepad focus (0.1.81): ImGui nav stopped on the whole
+// scrolling child as one big frame (tab -> list -> SAVE), never on a
+// setting. The panel owns focus now: every switch/slider/segmented/
+// radio/button row registers itself in draw order each frame; pad
+// input at the top of the frame moves/adjusts against last frame's
+// registry (panel_focus_logic.h), the row helpers consume the pending
+// action while drawing, and the focused row gets a red frame around
+// the row itself. L1/R1 tabs and B close stay as they were.
+enum class FocusKind { Toggle, Segmented, Slider, Radio, Button };
+struct FocusItem {
+    const char* key;
+    FocusKind kind;
+    int count;      // choices for segmented/radio, step for slider
+    bool enabled;
+    bool in_scroll; // inside the scrolling child (scroll-into-view)
+    ImVec2 mn, mx;  // row rect, screen coords
+};
+std::vector<FocusItem> g_focus_items;
+int g_focus = 0;
+bool g_focus_visible = false;  // frame shows once the pad drives focus
+bool g_focus_scroll = false;   // focus moved: scroll it into view
+float g_focus_scroll_delta = 0;
+bool g_in_scroll_child = false;
+ImVec2 g_scroll_view_mn, g_scroll_view_mx;
+const char* g_pending_key = nullptr;
+int g_pending_action = padfocus::kNone;
+
+int RegisterFocus(const char* key, FocusKind kind, int count, bool enabled) {
+    int idx = int(g_focus_items.size());
+    g_focus_items.push_back({key, kind, count, enabled, g_in_scroll_child,
+                             ImVec2(0, 0), ImVec2(0, 0)});
+    return idx;
+}
+int ConsumePending(const char* key) {
+    if (g_pending_key && std::strcmp(g_pending_key, key) == 0) {
+        g_pending_key = nullptr;
+        return g_pending_action;
+    }
+    return padfocus::kNone;
+}
+// finish a registered row: record its rect, queue the scroll that
+// brings it into view, and draw the red per-row frame when focused
+void FinishFocus(int idx, ImVec2 mn, ImVec2 mx) {
+    if (idx < 0 || idx >= int(g_focus_items.size())) return;
+    FocusItem& it = g_focus_items[idx];
+    it.mn = mn;
+    it.mx = mx;
+    if (idx != g_focus) return;
+    if (g_focus_scroll && it.in_scroll) {
+        const float pad = 14.0f;
+        if (mn.y < g_scroll_view_mn.y + pad)
+            g_focus_scroll_delta = mn.y - (g_scroll_view_mn.y + pad);
+        else if (mx.y > g_scroll_view_mx.y - pad)
+            g_focus_scroll_delta = mx.y - (g_scroll_view_mx.y - pad);
+    }
+    if (g_focus_visible) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRect(ImVec2(mn.x - 8.0f, mn.y - 6.0f),
+                    ImVec2(mx.x + 8.0f, mx.y + 6.0f),
+                    IM_COL32(255, 64, 70, 255), 10.0f, 0, 3.5f);
+    }
+}
+// a focusable row drawn by hand at the call site (radio group,
+// slider): FocusBegin registers + consumes the pending pad action,
+// FocusEnd records the row rect and frame
+struct FocusRowScope {
+    int idx = -1;
+    int action = padfocus::kNone;
+    ImVec2 mn = ImVec2(0, 0);
+    float w = 0;
+};
+FocusRowScope FocusBegin(const char* key, FocusKind kind, int count,
+                         bool enabled = true) {
+    FocusRowScope sc;
+    sc.idx = RegisterFocus(key, kind, count, enabled);
+    sc.action = ConsumePending(key);
+    sc.mn = ImGui::GetCursorScreenPos();
+    sc.w = ImGui::GetContentRegionAvail().x;
+    return sc;
+}
+void FocusEnd(const FocusRowScope& sc) {
+    float bottom = ImGui::GetCursorScreenPos().y -
+                   ImGui::GetStyle().ItemSpacing.y * 0.5f;
+    FinishFocus(sc.idx, sc.mn, ImVec2(sc.mn.x + sc.w, bottom));
+}
+// a focusable button: touch tap or pad A both activate it, the frame
+// hugs the button itself
+bool FocusButton(const char* label, ImVec2 size, const char* key,
+                 bool enabled = true) {
+    int idx = RegisterFocus(key, FocusKind::Button, 0, enabled);
+    int action = ConsumePending(key);
+    bool clicked = ImGui::Button(label, size);
+    FinishFocus(idx, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    return clicked || action == padfocus::kActivate;
+}
 bool g_dirty = false;       // settings changed, save debounced (below)
 bool g_was_open = false;    // panel-open edge: snapshot restart fields
 savebtn::RestartFields g_restart_at_open;
@@ -56,34 +154,41 @@ const char* L(const char* en, const char* id) { return Id() ? id : en; }
 
 // SK panel theme: near-black glass, racing red accents, white text -
 // the same language as the touch overlay and the game's own menus
-void PushPanelStyle() {
+void PushPanelStyle(bool pony_theme = false) {
+    // Pony skin: the layout editor follows the artwork's white/grey
+    // (Connor 2026-12-23); the settings panel keeps racing red.
+    auto C = [pony_theme](float r, float g, float b, float a) {
+        if (!pony_theme) return ImVec4(r, g, b, a);
+        float grey = 0.16f + 0.72f * r;
+        return ImVec4(grey, grey, grey + 0.02f, a);
+    };
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.03f, 0.03f, 0.05f, 0.97f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.35f, 0.03f, 0.05f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.55f, 0.05f, 0.07f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_TitleBg, C(0.35f, 0.03f, 0.05f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, C(0.55f, 0.05f, 0.07f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.10f, 0.10f, 0.13f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.16f, 0.10f, 0.12f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.25f, 0.06f, 0.08f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.89f, 0.12f, 0.14f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.89f, 0.12f, 0.14f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(1.0f, 0.25f, 0.25f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.05f, 0.07f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.45f, 0.06f, 0.08f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.65f, 0.08f, 0.10f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.89f, 0.12f, 0.14f, 0.55f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, C(0.16f, 0.10f, 0.12f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, C(0.25f, 0.06f, 0.08f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, C(0.89f, 0.12f, 0.14f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, C(0.89f, 0.12f, 0.14f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, C(1.0f, 0.25f, 0.25f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, C(0.14f, 0.05f, 0.07f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, C(0.45f, 0.06f, 0.08f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, C(0.65f, 0.08f, 0.10f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Separator, C(0.89f, 0.12f, 0.14f, 0.55f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.96f, 0.97f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImVec4(0.62f, 0.62f, 0.66f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.05f, 0.05f, 0.07f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.55f, 0.05f, 0.07f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(0.75f, 0.08f, 0.10f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(0.89f, 0.12f, 0.14f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, C(0.55f, 0.05f, 0.07f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, C(0.75f, 0.08f, 0.10f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, C(0.89f, 0.12f, 0.14f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f);
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 26.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 8.0f);
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.89f, 0.12f, 0.14f, 0.8f));
-    ImGui::PushStyleColor(ImGuiCol_NavHighlight, ImVec4(1.0f, 0.35f, 0.38f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, C(0.89f, 0.12f, 0.14f, 0.8f));
+    ImGui::PushStyleColor(ImGuiCol_NavHighlight, C(1.0f, 0.35f, 0.38f, 1.0f));
 }
 void PopPanelStyle() {
     ImGui::PopStyleVar(5);
@@ -152,6 +257,13 @@ void RowLine() {
 bool ToggleRow(const char* label, const char* id, bool* v, const char* desc) {
     const float avail = ImGui::GetContentRegionAvail().x;
     const float sw_w = 104.0f, sw_h = 56.0f;
+    FocusRowScope fr = FocusBegin(id, FocusKind::Toggle, 0);
+    bool pad_changed = false;
+    if (fr.action != padfocus::kNone) {
+        bool nv = padfocus::ToggleValue(*v, fr.action);
+        pad_changed = nv != *v;
+        *v = nv;
+    }
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(label);
     ImGui::SameLine(avail - sw_w);
@@ -166,8 +278,9 @@ bool ToggleRow(const char* label, const char* id, bool* v, const char* desc) {
     dl->AddCircleFilled(ImVec2(knob_x, p.y + sw_h * 0.5f), sw_h * 0.5f - 5.0f,
                         IM_COL32(255, 255, 255, 255));
     if (desc) Desc(desc);
+    FocusEnd(fr);
     RowLine();
-    return clicked;
+    return clicked || pad_changed;
 }
 
 
@@ -183,6 +296,12 @@ bool MeterWatermarkRow(const char* meter_label, bool* show_fps,
     ImDrawList* dl = ImGui::GetWindowDrawList();
     auto seg = [&](const char* id, const char* const* opts, int count,
                    int* sel, float cell_w) {
+        int fidx = RegisterFocus(id, FocusKind::Segmented, count, true);
+        int faction = ConsumePending(id);
+        if (faction != padfocus::kNone) {
+            int ns = padfocus::SegmentedIndex(*sel, count, faction);
+            if (ns != *sel) { *sel = ns; changed = true; }
+        }
         ImVec2 p = ImGui::GetCursorScreenPos();
         float w = cell_w * float(count);
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
@@ -202,16 +321,24 @@ bool MeterWatermarkRow(const char* meter_label, bool* show_fps,
                                p.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
                         IM_COL32(255, 255, 255, 255), opts[i]);
         }
+        FinishFocus(fidx, p, ImVec2(p.x + w, p.y + h));
     };
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(meter_label);
     ImGui::SameLine(0, 16.0f);
     {
         const float sw_w = 104.0f;
+        int fidx = RegisterFocus("##show_fps1", FocusKind::Toggle, 0, true);
+        int faction = ConsumePending("##show_fps1");
+        if (faction != padfocus::kNone) {
+            bool nv = padfocus::ToggleValue(*show_fps, faction);
+            if (nv != *show_fps) { *show_fps = nv; changed = true; }
+        }
         ImVec2 p = ImGui::GetCursorScreenPos();
         if (ImGui::InvisibleButton("##show_fps1", ImVec2(sw_w, h))) {
             *show_fps = !*show_fps; changed = true;
         }
+        FinishFocus(fidx, p, ImVec2(p.x + sw_w, p.y + h));
         dl->AddRectFilled(p, ImVec2(p.x + sw_w, p.y + h),
                           *show_fps ? IM_COL32(200, 22, 28, 255)
                                     : IM_COL32(58, 58, 66, 255), h * 0.5f);
@@ -239,6 +366,13 @@ bool MeterWatermarkRow(const char* meter_label, bool* show_fps,
 // the layout never jumps when a choice stops applying.
 bool SegmentedRow(const char* label, const char* id, const char* const* opts,
                   int count, int* sel, bool enabled) {
+    FocusRowScope fr = FocusBegin(id, FocusKind::Segmented, count, enabled);
+    bool pad_changed = false;
+    if (enabled && fr.action != padfocus::kNone) {
+        int ns = padfocus::SegmentedIndex(*sel, count, fr.action);
+        pad_changed = ns != *sel;
+        *sel = ns;
+    }
     const float avail = ImGui::GetContentRegionAvail().x;
     const float seg_h = 56.0f;
     float widest = 0.0f;
@@ -301,8 +435,9 @@ bool SegmentedRow(const char* label, const char* id, const char* const* opts,
                     opts[i]);
         dl->PopClipRect();
     }
+    FocusEnd(fr);
     RowLine();
-    return clicked;
+    return clicked || pad_changed;
 }
 
 // a gamepad source's player-facing name (controls.h sources: SDL button
@@ -342,9 +477,9 @@ struct BindRow { const char* en; const char* id; int action; };
 constexpr BindRow kBindRows[] = {
     {"GAS", "GAS", controls::kA},
     {"BRAKE (front)", "REM (depan)", controls::kX},
-    {"SLIDE (rear brake)", "SLIDE (rem belakang)", controls::kRT},
+    {"SKID (rear brake)", "SKID (rem belakang)", controls::kRT},
     {"ATTACK", "SERANG", controls::kB},
-    {"DUCK", "REBAH", controls::kY},
+    {"SLIDE (PowerDown)", "SLIDE (PowerDown)", controls::kY},
     {"BOOST", "BOOST", controls::kWhite},
     {"TRICK", "TRIK", controls::kLT},
     {"CAMERA", "KAMERA", controls::kBack},
@@ -375,7 +510,8 @@ void LayoutEditorUi(float W, float H) {
     if (sel < 0 || sel >= controls::kSpotCount) sel = 2;
     ImGuiIO& io = ImGui::GetIO();
 
-    PushPanelStyle();
+    const bool pony = skin::Pony(Opt().touch_skin);
+    PushPanelStyle(pony);
     ImGui::SetNextWindowPos(ImVec2(W * 0.5f, H * 0.06f), ImGuiCond_Always, ImVec2(0.5f, 0));
     ImGui::SetNextWindowSize(ImVec2(std::min(W * 0.58f, 900.0f), 0), ImGuiCond_Always);
     ImGui::Begin(L("Arrange touch buttons", "Atur tombol sentuh"), nullptr,
@@ -386,7 +522,7 @@ void LayoutEditorUi(float W, float H) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
     // selected button + its size on one line, the gesture hint under it
     controls::Spot& spot = prof.spot[sel];
-    ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s: %s - %s %d%%",
+    ImGui::TextColored(pony ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s: %s - %s %d%%",
                        L("Selected", "Terpilih"),
                        Id() ? controls::kSpotDefs[sel].label_id
                             : controls::kSpotDefs[sel].label_en,
@@ -426,8 +562,8 @@ void LayoutEditorUi(float W, float H) {
         g_last_change = ImGui::GetTime();
     }
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.05f, 0.07f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.75f, 0.08f, 0.10f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, pony ? ImVec4(0.36f, 0.36f, 0.39f, 1.0f) : ImVec4(0.55f, 0.05f, 0.07f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pony ? ImVec4(0.55f, 0.55f, 0.58f, 1.0f) : ImVec4(0.75f, 0.08f, 0.10f, 1.0f));
     if (ImGui::Button(L("Done", "Selesai"), ImVec2(btn_w, btn_h))) {
         controls::LayoutEdit() = false;
         g_drag_spot = -1;
@@ -594,9 +730,12 @@ void MenuUi(double fps) {
     o.panel_open = g_open;
     if (g_open && !g_was_open) {
         g_restart_at_open = RestartNow();
-        // a pad player lands on the selected tab, ready for D-pad/stick;
-        // without this ImGui nav has no focus and ignores the pad
-        if (input::PadConnected()) g_nav_focus = true;
+        // a pad player lands on the first setting of the tab, frame
+        // showing; a touch player sees no frame until the pad drives
+        g_focus = 0;
+        g_focus_items.clear();
+        g_focus_scroll = true;
+        g_focus_visible = input::PadConnected();
     }
     g_was_open = g_open;
     if (!g_open) {
@@ -629,8 +768,19 @@ void MenuUi(double fps) {
     ImGui::Begin("##sk_panel", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                     ImGuiWindowFlags_NoNav);
     ImGui::SetWindowFontScale(kPanelFontScale);
+    if (uint64_t bg = ui::UiImage("panel_bg")) {
+        // the game's own menu frame (background.bog), loaded from
+        // the player's disc at runtime; dark veil keeps rows readable
+        ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddImage(ImTextureID(bg), wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
+                     ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, 255));
+        dl->AddRectFilled(wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
+                          IM_COL32(5, 8, 10, 165));
+    }
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(16, 18));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(16, 14));
     bool changed = false;
@@ -654,10 +804,18 @@ void MenuUi(double fps) {
         std::snprintf(right, sizeof(right), "%s %s",
                       L("Settings", "Pengaturan"), BUILD_VERSION);
         dl->PushClipRect(p, ImVec2(p.x + w - 16.0f, p.y + h), true);
-        dl->AddText(font, 46.0f, ImVec2(p.x + 28.0f, p.y + (h - 46.0f) * 0.5f),
+        float title_x = p.x + 28.0f;
+        if (uint64_t logo = ui::UiImage("panel_logo")) {
+            // splashlogo.bog, the game's own SK mark
+            dl->AddImage(ImTextureID(logo), ImVec2(p.x + 20.0f, p.y + 6.0f),
+                         ImVec2(p.x + 20.0f + (h - 12.0f) * 2.0f, p.y + h - 6.0f),
+                         ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, 255));
+            title_x = p.x + 36.0f + (h - 12.0f) * 2.0f;
+        }
+        dl->AddText(font, 46.0f, ImVec2(title_x, p.y + (h - 46.0f) * 0.5f),
                     IM_COL32(255, 255, 255, 255), title);
         float right_w = font->CalcTextSizeA(30.0f, FLT_MAX, 0.0f, right).x;
-        float port_x = p.x + 28.0f + font->CalcTextSizeA(46.0f, FLT_MAX, 0.0f, title).x + 22.0f;
+        float port_x = title_x + font->CalcTextSizeA(46.0f, FLT_MAX, 0.0f, title).x + 22.0f;
         float port_pre_w = font->CalcTextSizeA(30.0f, FLT_MAX, 0.0f, port_pre).x;
         float port_name_w = font->CalcTextSizeA(30.0f, FLT_MAX, 0.0f, port_name).x;
         if (port_x + port_pre_w + port_name_w < p.x + w - 24.0f - right_w - 16.0f) {
@@ -673,9 +831,27 @@ void MenuUi(double fps) {
         ImGui::Dummy(ImVec2(w, h));
     }
 
-    // Gamepad panel control (1.0.2): L1/R1 switch tabs, B closes.
-    // A slider being tweaked keeps L1/R1/B for itself (ImGui's tweak
-    // and cancel), and a binding capture keeps every press.
+    // Gamepad panel control: L1/R1 switch tabs, B closes (1.0.2);
+    // D-pad/left stick stops on every setting, left/right changes
+    // its value, A activates (0.1.81, panel_focus_logic.h). Input
+    // reads last frame's focus registry; the rows below rebuild it
+    // and consume the pending action. A binding capture keeps every
+    // press, the calibration card keeps the pad (B cancels it).
+    if (g_cal != CalState::Idle) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight))
+            g_cal = CalState::Idle;  // B cancels the card
+        else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown)) {
+            if (g_cal == CalState::Instruct) {
+                g_cal_sampler.Begin(ImGui::GetTime());
+                g_cal = CalState::Sampling;
+            } else if (g_cal == CalState::FailedMoved ||
+                       g_cal == CalState::FailedNotFlat) {
+                g_cal = CalState::Instruct;
+            } else if (g_cal == CalState::Done) {
+                g_cal = CalState::Idle;
+            }
+        }
+    }
     if (controls::CaptureAction() < 0 && g_cal == CalState::Idle &&
         !ImGui::IsAnyItemActive()) {
         int dir = (ImGui::IsKeyPressed(ImGuiKey_GamepadR1) ? 1 : 0) -
@@ -684,12 +860,52 @@ void MenuUi(double fps) {
             g_tab = padpanel::CycleTab(g_tab, dir);
             g_scroll.Reset();
             g_scroll_top = true;
-            g_nav_focus = true;
+            g_focus = 0;
+            g_focus_items.clear();
+            g_focus_scroll = true;
+            g_focus_visible = true;
         } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
             g_open = false;
             o.panel_open = false;
+        } else {
+            auto pressed = [](ImGuiKey a, ImGuiKey b) {
+                return ImGui::IsKeyPressed(a, true) ||
+                       ImGui::IsKeyPressed(b, true);
+            };
+            int move = (pressed(ImGuiKey_GamepadDpadDown,
+                                ImGuiKey_GamepadLStickDown) ? 1 : 0) -
+                       (pressed(ImGuiKey_GamepadDpadUp,
+                                ImGuiKey_GamepadLStickUp) ? 1 : 0);
+            int action = padfocus::kNone;
+            if (pressed(ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft))
+                action = padfocus::kLeft;
+            else if (pressed(ImGuiKey_GamepadDpadRight,
+                             ImGuiKey_GamepadLStickRight))
+                action = padfocus::kRight;
+            else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown))
+                action = padfocus::kActivate;
+            if (move != 0 || action != padfocus::kNone)
+                g_focus_visible = true;
+            if (move != 0 && !g_focus_items.empty()) {
+                int enabled[128];
+                int n = std::min(int(g_focus_items.size()), 128);
+                for (int i = 0; i < n; i++)
+                    enabled[i] = g_focus_items[i].enabled ? 1 : 0;
+                g_focus = padfocus::MoveFocus(enabled, n, g_focus, move);
+                g_focus_scroll = true;
+            } else if (action != padfocus::kNone &&
+                       g_focus >= 0 &&
+                       g_focus < int(g_focus_items.size()) &&
+                       g_focus_items[g_focus].enabled) {
+                g_pending_key = g_focus_items[g_focus].key;
+                g_pending_action = action;
+            }
         }
     }
+    if (ImGui::IsMouseClicked(0)) g_focus_visible = false;  // touch took over
+    // rows below rebuild the registry in draw order
+    g_focus_items.clear();
+    g_focus_scroll_delta = 0;
 
     // tab bar pinned above the scrolling rows: selected tab is a
     // solid red block, the rest plain text on the panel background
@@ -708,14 +924,12 @@ void MenuUi(double fps) {
                                   : ImVec4(0.78f, 0.78f, 0.82f, 1.0f));
         char label[64];
         std::snprintf(label, sizeof(label), "%s##tab%d", tabs[i], i);
-        if (g_nav_focus && sel) {
-            ImGui::SetKeyboardFocusHere();
-            g_nav_focus = false;
-        }
         if (ImGui::Button(label, ImVec2(tab_w, 68)) && g_tab != i) {
             g_tab = i;
             g_scroll.Reset();
             g_scroll_top = true;
+            g_focus = 0;
+            g_focus_scroll = true;
         }
         ImGui::PopStyleColor(3);
     }
@@ -732,7 +946,13 @@ void MenuUi(double fps) {
     // window's move id, so that check was false for the whole drag
     // and drag-scroll never started - only the scrollbar moved.
     ImGui::BeginChild("##panel_scroll", ImVec2(0, ImGui::GetContentRegionAvail().y - 104.0f), false,
-                      ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoMove);
+                      ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoMove |
+                          ImGuiWindowFlags_NoNav);
+    g_in_scroll_child = true;
+    g_scroll_view_mn = ImGui::GetWindowPos();
+    ImVec2 view_size = ImGui::GetWindowSize();
+    g_scroll_view_mx = ImVec2(g_scroll_view_mn.x + view_size.x,
+                              g_scroll_view_mn.y + view_size.y);
     ImGui::SetWindowFontScale(kPanelFontScale);
     if (g_scroll_top) {
         ImGui::SetScrollY(0.0f);
@@ -768,11 +988,18 @@ void MenuUi(double fps) {
     }
     if (g_tab == 1) {
     Section(L("LANGUAGE", "BAHASA"), L("game and panel", "game dan panel"));
+    FocusRowScope fr_lang = FocusBegin("##language", FocusKind::Radio, 2);
+    if (fr_lang.action != padfocus::kNone) {
+        int idx = padfocus::RadioIndex(o.language == 1 ? 0 : 1, 2, fr_lang.action);
+        o.language = idx == 0 ? 1 : 0;
+        changed = true;
+    }
     RowLabel(L("Language", "Bahasa"));
     if (ImGui::RadioButton("Bahasa Indonesia", o.language == 1)) { o.language = 1; changed = true; }
     ImGui::SameLine();
     if (ImGui::RadioButton("English", o.language == 0)) { o.language = 0; changed = true; }
     Desc(L("Restart to apply.", "Mulai ulang untuk menerapkan."));
+    FocusEnd(fr_lang);
     RowLine();
     }
     if (g_tab == 2) {
@@ -793,6 +1020,13 @@ void MenuUi(double fps) {
         const char* names[kPresetCount] = {L("Kentang 50%", "Kentang 50%"),
                                            L("Balanced 70%", "Seimbang 70%"),
                                            L("Max 100%", "Maks 100%")};
+        FocusRowScope fr_preset = FocusBegin("##preset", FocusKind::Radio,
+                                             kPresetCount);
+        if (fr_preset.action != padfocus::kNone) {
+            ApplyGraphicsPreset(padfocus::RadioIndex(active, kPresetCount,
+                                                     fr_preset.action));
+            changed = true;
+        }
         RowLabel(L("Graphics preset", "Preset grafis"));
         for (int i = 0; i < kPresetCount; i++) {
             if (i) ImGui::SameLine(0, 36);
@@ -811,12 +1045,21 @@ void MenuUi(double fps) {
                       : active == 0 ? L("Kentang", "Kentang")
                       : active == 1 ? L("Balanced", "Seimbang") : L("Max", "Maks"));
         Desc(desc);
+        FocusEnd(fr_preset);
         RowLine();
     }
     {
         // PES-style slider: label left, value right, track full width
+        FocusRowScope fr_render = FocusBegin("##render_scale",
+                                             FocusKind::Slider, 5);
         const float avail = ImGui::GetContentRegionAvail().x;
-        int render = int(app::Get().render_percent);
+        int render = std::clamp(int(app::Get().render_percent) +
+                                    padfocus::SliderDelta(fr_render.action, 5),
+                                40, 150);
+        if (render != int(app::Get().render_percent)) {
+            app::Get().render_percent = uint32_t(render);
+            changed = true;
+        }
         char val[16];
         std::snprintf(val, sizeof(val), "%d%%", render);
         ImGui::AlignTextToFramePadding();
@@ -830,6 +1073,7 @@ void MenuUi(double fps) {
         }
         Desc(L("Internal resolution. 70% recommended; higher is sharper but heavier. Restart to apply.",
                "Resolusi internal. Disarankan 70%; lebih tinggi lebih tajam, lebih berat. Mulai ulang untuk menerapkan."));
+        FocusEnd(fr_render);
         RowLine();
     }
     if (o.migration_fps_note)  // migration 2 lifted a silent 30 cap at this boot
@@ -837,6 +1081,15 @@ void MenuUi(double fps) {
                "Batas FPS dipindah sekali dari 30 ke 60 (preset lama memasang 30 diam-diam). Pilih 30 di bawah kalau mau."));
     // display cap only, never game speed: Unlimited removes it, the
     // guest still paces at its native 60 Hz
+    FocusRowScope fr_fpscap = FocusBegin("##fps_cap", FocusKind::Radio, 3);
+    if (fr_fpscap.action != padfocus::kNone) {
+        const int caps[3] = {30, 60, 0};
+        int cur = app::Get().fps_cap == 30 ? 0
+                  : app::Get().fps_cap == 60 ? 1 : 2;
+        app::Get().fps_cap =
+            uint32_t(caps[padfocus::RadioIndex(cur, 3, fr_fpscap.action)]);
+        changed = true;
+    }
     RowLabel(L("FPS cap", "Batas FPS"));
     if (ImGui::RadioButton("30 FPS", app::Get().fps_cap == 30)) { app::Get().fps_cap = 30; changed = true; }
     ImGui::SameLine();
@@ -852,6 +1105,7 @@ void MenuUi(double fps) {
                  "30 FPS aktif: lebih adem, hemat baterai. Kecepatan game tetap normal.")
              : L("Display cap for battery/heat. Game itself runs at native 60 Hz.",
                  "Batas tampilan buat baterai/panas. Game jalan di 60 Hz bawaan."));
+    FocusEnd(fr_fpscap);
     RowLine();
     changed |= ToggleRow("VSync", "##vsync", &app::Get().vsync,
                          L("Syncs to the screen, removes tearing. Restart to apply.", "Sinkron ke layar, gambar tidak sobek. Mulai ulang untuk menerapkan."));
@@ -867,8 +1121,9 @@ void MenuUi(double fps) {
     // the bottom, place picked under it, active only while PISAH).
     Section("FPS HUD", "");
     RowLabel("");
-    if (ImGui::Button(L("Reset FPS HUD", "Reset FPS HUD"),
-                      ImVec2(ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x, 0))) {
+    if (FocusButton(L("Reset FPS HUD", "Reset FPS HUD"),
+                      ImVec2(ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x, 0),
+                      "##reset_fps_hud")) {
         // back to simple: FPS+AVG+graph+Port by merged, top centre
         o.show_fps = true;
         o.fps_show_fps = o.fps_show_avg = o.fps_show_graph = true;
@@ -903,7 +1158,7 @@ void MenuUi(double fps) {
         const float col_h = row_h * 5.0f + 8.0f;  // item rows per column
         ImGui::BeginChild("##fps_hud_left", ImVec2(col_w, col_h), false,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                              ImGuiWindowFlags_NoMove);
+                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav);
         ImGui::SetWindowFontScale(kPanelFontScale);
         changed |= ToggleRow("FPS", "##fps_show_fps", &o.fps_show_fps, nullptr);
         changed |= ToggleRow("AVG", "##fps_show_avg", &o.fps_show_avg, nullptr);
@@ -919,7 +1174,7 @@ void MenuUi(double fps) {
         ImGui::SameLine(0, col_gap);
         ImGui::BeginChild("##fps_hud_right", ImVec2(col_w, col_h), false,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                              ImGuiWindowFlags_NoMove);
+                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav);
         ImGui::SetWindowFontScale(kPanelFontScale);
         changed |= ToggleRow("CPU", "##fps_show_cpu", &o.fps_show_cpu, nullptr);
         changed |= ToggleRow("SoC", "##fps_show_soc", &o.fps_show_soc, nullptr);
@@ -935,6 +1190,7 @@ void MenuUi(double fps) {
     }
     if (g_tab == 3) {
     Section(L("ASPECT RATIO", "RASIO LAYAR"), L("how 4:3 fills your screen", "cara 4:3 mengisi layar"));
+    FocusRowScope fr_aspect;
     {
         // Choices wrap by measured width inside the control column,
         // so a wider font can never push the last choice (FULL
@@ -942,6 +1198,21 @@ void MenuUi(double fps) {
         const float avail = ImGui::GetContentRegionAvail().x;
         const float label_px = avail * kLabelCol;
         const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        int aspect_count = 0, aspect_cur = -1;
+        for (const AspectChoice& a : kAspects) {
+            if (o.aspect_ratio == a.code) aspect_cur = aspect_count;
+            aspect_count++;
+        }
+        fr_aspect = FocusBegin("##aspect", FocusKind::Radio,
+                                             aspect_count);
+        if (fr_aspect.action != padfocus::kNone) {
+            int idx = padfocus::RadioIndex(aspect_cur, aspect_count,
+                                           fr_aspect.action);
+            int i = 0;
+            for (const AspectChoice& a : kAspects)
+                if (i++ == idx) o.aspect_ratio = a.code;
+            changed = true;
+        }
         RowLabel(L("Aspect ratio", "Rasio layar"));
         float used = 0.0f;
         bool first = true;
@@ -970,6 +1241,7 @@ void MenuUi(double fps) {
     }
     Desc(L("FULL SCREEN fills the screen. With Ultrawide view on the camera widens instead of stretching. 4:3 is the original shape with side bars. Restart to apply.",
            "FULL SCREEN memenuhi layar. Dengan Pandangan ultrawide menyala kamera melebar, bukan meregang. 4:3 bentuk asli, bar di samping. Mulai ulang untuk menerapkan."));
+    FocusEnd(fr_aspect);
     RowLine();
     changed |= ToggleRow(L("Ultrawide view", "Pandangan ultrawide"), "##ultrawide", &o.ultrawide,
                          L("Wider camera instead of stretching (experimental). Only above 4:3. Restart to apply.",
@@ -979,24 +1251,62 @@ void MenuUi(double fps) {
     Section(L("CONTROLS", "KONTROL"), L("touch overlay and gamepad", "overlay sentuh dan gamepad"));
     changed |= ToggleRow(L("Touch controls", "Kontrol sentuh"), "##touch_controls", &o.touch_controls,
                          L("Show the on-screen buttons.", "Tampilkan tombol di layar."));
+    {
+        const char* skin_opts[2] = {L("DEFAULT", "BAWAAN"), "PONY"};
+        int skin_sel = int(o.touch_skin > 1 ? 0 : o.touch_skin);
+        if (SegmentedRow(L("Button skin", "Skin tombol"), "##touch_skin", skin_opts, 2,
+                         &skin_sel, true)) {
+            o.touch_skin = uint32_t(skin_sel);
+            changed = true;
+        }
+        Desc(L("Skin By Pony: contributor artwork. Layout and touch areas stay the same.",
+               "Skin By Pony: gambar dari kontributor. Layout dan area sentuh tetap sama."));
+        // preview strip of the Pony artwork in spot order, arrows
+        // exactly as they will draw (D-pad and up/down swapped per
+        // Connor 2026-12-23, common/skin_logic.h)
+        const int spots[9] = {0, 1, 11, 12, 9, 10, 2, 3, 4};
+        const char* names[9] = {"KIRI", "KANAN", "MENU KIRI", "MENU KANAN", "CONDONG",
+                                "WHEELIE", "GAS", "REM", "SERANG"};
+        float avail = ImGui::GetContentRegionAvail().x;
+        float cell = avail / 9.0f, img = std::min(cell - 8.0f, 110.0f);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        bool pony = skin::Pony(o.touch_skin);
+        for (int i = 0; i < 9; i++) {
+            float cx = p.x + cell * (float(i) + 0.5f);
+            dl->AddCircleFilled(ImVec2(cx, p.y + img * 0.5f), img * 0.5f,
+                                IM_COL32(10, 10, 14, pony ? 200 : 110), 32);
+            if (uint64_t tex = ui::UiImage(skin::kPonyKey[spots[i]]))
+                dl->AddImage(ImTextureID(tex), ImVec2(cx - img * 0.5f, p.y),
+                             ImVec2(cx + img * 0.5f, p.y + img), ImVec2(0, 0), ImVec2(1, 1),
+                             IM_COL32(255, 255, 255, pony ? 255 : 120));
+            ImVec2 ts = ImGui::CalcTextSize(names[i]);
+            float scale = std::min(0.8f, (cell - 4.0f) / ts.x);
+            dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * scale,
+                        ImVec2(cx - ts.x * scale * 0.5f, p.y + img + 4.0f),
+                        IM_COL32(220, 220, 226, pony ? 255 : 140), names[i]);
+        }
+        ImGui::Dummy(ImVec2(avail, img + 34.0f));
+        RowLine();
+    }
     RowLabel(L("Touch layout", "Layout sentuh"));
     {
         float ctrl_w = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x;
-        if (ImGui::Button(L("Arrange buttons", "Atur tombol"), ImVec2(ctrl_w * 0.60f, 0))) {
+        if (FocusButton(L("Arrange buttons", "Atur tombol"), ImVec2(ctrl_w * 0.60f, 0), "##arrange")) {
             controls::LayoutEdit() = true;
             g_open = false;  // the editor works over the live overlay
             if (changed || g_dirty) { app::Save(); g_dirty = false; changed = false; }
         }
         ImGui::SameLine();
-        if (ImGui::Button(L("Reset layout", "Reset layout"), ImVec2(ctrl_w * 0.40f, 0))) {
+        if (FocusButton(L("Reset layout", "Reset layout"), ImVec2(ctrl_w * 0.40f, 0), "##reset_layout")) {
             controls::ResetSpots(controls::Prof());
             changed = true;
         }
     }
     Desc(L("Drag to move, pinch with two fingers to size, slider for opacity. Saved automatically.",
            "Seret untuk memindah, cubit dua jari untuk ukuran, slider untuk opasitas. Tersimpan otomatis."));
-    Desc(L("GAS/REM/SLIDE/SERANG/REBAH/BOOST/TRIK: the small chip on each button is its Xbox button.",
-           "GAS/REM/SLIDE/SERANG/REBAH/BOOST/TRIK: chip kecil di tombol adalah tombol Xbox-nya."));
+    Desc(L("GAS/REM/SKID/SERANG/SLIDE/BOOST/TRIK: the small chip on each button is its Xbox button.",
+           "GAS/REM/SKID/SERANG/SLIDE/BOOST/TRIK: chip kecil di tombol adalah tombol Xbox-nya."));
     RowLine();
 
     Section(L("STEERING", "STEER"), L("buttons or analog", "tombol atau analog"));
@@ -1018,33 +1328,48 @@ void MenuUi(double fps) {
                          L("Tilting the phone adds steer on top of the buttons or analog stick.",
                            "Miringkan HP menambah steer di atas tombol atau stick analog."));
     {
-        int gst = int(o.gyro_strength);
+        FocusRowScope fr_gyro_strength = FocusBegin("##gyro_strength", FocusKind::Slider, 5);
+        int gst = std::clamp(int(o.gyro_strength) +
+                                   padfocus::SliderDelta(fr_gyro_strength.action, 5),
+                               0, 100);
+        if (gst != int(o.gyro_strength)) { o.gyro_strength = uint32_t(gst); changed = true; }
         RowLabel(L("Strength", "Kekuatan"));
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::SliderInt("##gyro_strength", &gst, 0, 100, "%d%%")) {
             o.gyro_strength = uint32_t(gst);
             changed = true;
         }
-        int gs = int(o.gyro_sens);
+        FocusEnd(fr_gyro_strength);
+        FocusRowScope fr_gyro_sens = FocusBegin("##gyro_sens", FocusKind::Slider, 5);
+        int gs = std::clamp(int(o.gyro_sens) +
+                                   padfocus::SliderDelta(fr_gyro_sens.action, 5),
+                               50, 200);
+        if (gs != int(o.gyro_sens)) { o.gyro_sens = uint32_t(gs); changed = true; }
         RowLabel(L("Gyro sensitivity", "Sensitivitas gyro"));
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::SliderInt("##gyro_sens", &gs, 50, 200, "%d%%")) {
             o.gyro_sens = uint32_t(gs);
             changed = true;
         }
-        int gd = int(o.gyro_deadzone);
+        FocusEnd(fr_gyro_sens);
+        FocusRowScope fr_gyro_deadzone = FocusBegin("##gyro_deadzone", FocusKind::Slider, 1);
+        int gd = std::clamp(int(o.gyro_deadzone) +
+                                   padfocus::SliderDelta(fr_gyro_deadzone.action, 1),
+                               0, 30);
+        if (gd != int(o.gyro_deadzone)) { o.gyro_deadzone = uint32_t(gd); changed = true; }
         RowLabel("Deadzone gyro");
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::SliderInt("##gyro_deadzone", &gd, 0, 30, "%d%%")) {
             o.gyro_deadzone = uint32_t(gd);
             changed = true;
         }
+        FocusEnd(fr_gyro_deadzone);
         RowLine();
     }
     RowLabel(L("Gyro centre", "Tengah gyro"));
     {
         float ctrl_w = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x;
-        if (ImGui::Button(L("Calibrate", "Kalibrasi"), ImVec2(ctrl_w * 0.60f, 0)))
+        if (FocusButton(L("Calibrate", "Kalibrasi"), ImVec2(ctrl_w * 0.60f, 0), "##calibrate"))
             g_cal = CalState::Instruct;
     }
     Desc(L("Place the phone flat, screen up, then confirm.",
@@ -1052,6 +1377,10 @@ void MenuUi(double fps) {
     changed |= ToggleRow(L("Invert gyro", "Balik gyro"), "##gyro_invert", &o.gyro_invert,
                          L("Flip the tilt direction.", "Balik arah miringnya."));
 
+    changed |= ToggleRow(L("Open panel with gamepad", "Buka panel dengan gamepad"), "##pad_panel", &o.pad_panel,
+                         L("L3+R3 or Back+Start opens the panel. Off: the combo does nothing.",
+                           "L3+R3 atau Back+Start membuka panel. Mati: kombinasi itu tidak membuka panel."));
+    RowLine();
     Section(L("GAMEPAD BUTTONS", "TOMBOL GAMEPAD"),
             L("tap a function, press its button", "tap fungsi, tekan tombolnya"));
     {
@@ -1077,7 +1406,15 @@ void MenuUi(double fps) {
         RowLine();
     }
     {
-        int dz = int(o.pad_deadzone);
+        FocusRowScope fr_pad_dz = FocusBegin("##pad_deadzone",
+                                             FocusKind::Slider, 1);
+        int dz = std::clamp(int(o.pad_deadzone) +
+                                padfocus::SliderDelta(fr_pad_dz.action, 1),
+                            0, 40);
+        if (dz != int(o.pad_deadzone)) {
+            o.pad_deadzone = uint32_t(dz);
+            changed = true;
+        }
         RowLabel("Deadzone");
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::SliderInt("##pad_deadzone", &dz, 0, 40, "%d%%")) {
@@ -1086,27 +1423,38 @@ void MenuUi(double fps) {
         }
         Desc(L("Stick movement inside this is ignored (drift guard).",
                "Gerakan stick di dalam ini diabaikan (anti drift)."));
+        FocusEnd(fr_pad_dz);
         RowLine();
     }
     changed |= ToggleRow(L("Vibration", "Getar"), "##pad_rumble", &o.pad_rumble,
                          L("Gamepad rumble from the game.", "Getaran gamepad dari game."));
     {
-        int rs = int(o.pad_rumble_strength);
+        FocusRowScope fr_rumble = FocusBegin("##pad_rumble_strength",
+                                             FocusKind::Slider, 5);
+        int rs = std::clamp(int(o.pad_rumble_strength) +
+                                padfocus::SliderDelta(fr_rumble.action, 5),
+                            10, 100);
+        if (rs != int(o.pad_rumble_strength)) {
+            o.pad_rumble_strength = uint32_t(rs);
+            changed = true;
+        }
         RowLabel(L("Vibration strength", "Kekuatan getar"));
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::SliderInt("##pad_rumble_strength", &rs, 10, 100, "%d%%")) {
             o.pad_rumble_strength = uint32_t(rs);
             changed = true;
         }
+        FocusEnd(fr_rumble);
         RowLine();
     }
-    Desc(L("Panel from the gamepad: L3+R3 or Back+Start opens it, D-pad/left stick moves, A selects, B closes, L1/R1 switch tabs, right stick scrolls. Touch buttons hide while a gamepad is connected.",
-           "Panel dari gamepad: L3+R3 atau Back+Start membuka, D-pad/stick kiri bergerak, A memilih, B menutup, L1/R1 ganti tab, stick kanan scroll. Tombol sentuh sembunyi selama gamepad terhubung."));
+    Desc(L("Panel from the gamepad: L3+R3 or Back+Start opens it, D-pad up/down stops on every setting, left/right changes it, A activates, B closes, L1/R1 switch tabs, right stick scrolls. Touch buttons hide while a gamepad is connected.",
+           "Panel dari gamepad: L3+R3 atau Back+Start membuka, D-pad atas/bawah berhenti di tiap setting, kiri/kanan mengubahnya, A mengaktifkan, B menutup, L1/R1 ganti tab, stick kanan scroll. Tombol sentuh sembunyi selama gamepad terhubung."));
     RowLabel(L("Test vibration", "Tes getar"));
     {
         float ctrl_w = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x;
         ImGui::BeginDisabled(!input::PadConnected());
-        if (ImGui::Button(L("Vibrate", "Getarkan"), ImVec2(ctrl_w * 0.60f, 0)))
+        if (FocusButton(L("Vibrate", "Getarkan"), ImVec2(ctrl_w * 0.60f, 0),
+                        "##vibrate", input::PadConnected()))
             input::PadTestRumble();
         ImGui::EndDisabled();
     }
@@ -1127,6 +1475,15 @@ void MenuUi(double fps) {
     const float bind_ctrl = bind_avail * (1.0f - kLabelCol) - ImGui::GetStyle().ItemSpacing.x;
     const float bind_w = bind_ctrl * 0.70f;
     const float hapus_w = bind_ctrl - bind_w;
+    static char bind_keys[32][24], clear_keys[32][24];
+    static bool bind_keys_ready = false;
+    if (!bind_keys_ready) {
+        for (int i = 0; i < 32; i++) {
+            std::snprintf(bind_keys[i], sizeof(bind_keys[i]), "##bind%d", i);
+            std::snprintf(clear_keys[i], sizeof(clear_keys[i]), "##clear%d", i);
+        }
+        bind_keys_ready = true;
+    }
     for (const BindRow& row : kBindRows) {
         ImGui::PushID(row.action);
         ImGui::AlignTextToFramePadding();
@@ -1143,7 +1500,8 @@ void MenuUi(double fps) {
                           PadSourceName(controls::Prof().pad[row.action]));
         if (listening)
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.05f, 0.07f, 1.0f));
-        if (ImGui::Button(label, ImVec2(bind_w, 0))) {
+        if (FocusButton(label, ImVec2(bind_w, 0),
+                        bind_keys[row.action])) {
             if (listening) {
                 controls::CaptureAction() = -1;  // tap again cancels
             } else {
@@ -1155,7 +1513,8 @@ void MenuUi(double fps) {
         if (listening) ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::BeginDisabled(empty);
-        if (ImGui::Button(L("Clear", "Hapus"), ImVec2(hapus_w, 0))) {
+        if (FocusButton(L("Clear", "Hapus"), ImVec2(hapus_w, 0),
+                        clear_keys[row.action], !empty)) {
             controls::BindPad(controls::Prof(), row.action, controls::kPadNone);
             if (listening) controls::CaptureAction() = -1;
             changed = true;
@@ -1164,14 +1523,14 @@ void MenuUi(double fps) {
         ImGui::PopID();
     }
     RowLabel("");
-    if (ImGui::Button(L("Reset gamepad buttons", "Reset tombol gamepad"), ImVec2(bind_w, 0))) {
+    if (FocusButton(L("Reset gamepad buttons", "Reset tombol gamepad"), ImVec2(bind_w, 0), "##reset_pad")) {
         controls::ResetPad(controls::Prof());
         controls::CaptureAction() = -1;
         changed = true;
     }
     if (controls::CaptureAction() >= 0) {
         ImGui::SameLine();
-        if (ImGui::Button(L("Cancel", "Batal"), ImVec2(hapus_w, 0)))
+        if (FocusButton(L("Cancel", "Batal"), ImVec2(hapus_w, 0), "##cancel_capture"))
             controls::CaptureAction() = -1;
     }
     }
@@ -1208,6 +1567,14 @@ void MenuUi(double fps) {
                 ImGui::SetScrollY(y + step);
         }
     }
+    if (g_focus_scroll) {
+        if (g_focus_scroll_delta != 0.0f)
+            ImGui::SetScrollY(std::clamp(
+                ImGui::GetScrollY() + g_focus_scroll_delta, 0.0f,
+                ImGui::GetScrollMaxY()));
+        g_focus_scroll = false;
+    }
+    g_in_scroll_child = false;
     ImGui::EndChild();  // ##panel_scroll
     ImGui::Separator();
     {
@@ -1231,9 +1598,9 @@ void MenuUi(double fps) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.06f, 0.08f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.78f, 0.08f, 0.10f, 1.0f));
         }
-        if (ImGui::Button(restart ? L("SAVE & RESTART", "SIMPAN & MULAI ULANG")
-                                  : L("SAVE", "SIMPAN"),
-                          ImVec2(btn_w, btn_h))) {
+        if (FocusButton(restart ? L("SAVE & RESTART", "SIMPAN & MULAI ULANG")
+                                : L("SAVE", "SIMPAN"),
+                        ImVec2(btn_w, btn_h), "##save")) {
             app::Save();
             g_dirty = false;
             changed = false;

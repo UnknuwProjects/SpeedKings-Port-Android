@@ -33,6 +33,7 @@
 #include "app/app.h"
 #include "common/controls.h"
 #include "common/options.h"
+#include "common/pad_panel_logic.h"
 #include "common/rumble_gate.h"
 #include "common/text_input.h"
 #include "core/log.h"
@@ -279,9 +280,12 @@ Pad Poll(int port) {
                              SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK)) ||
                             (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK) &&
                              SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START));
-                static bool was_both = false;
-                if (both && !was_both) game::Opt().panel_toggle = true;
-                was_both = both;
+                // shared edge with the UI feed (0.1.78): while the
+                // panel pauses the guest this Poll never runs, so
+                // the feed watches the combo there; one state for
+                // both or closing reopens on resume
+                if (game::padpanel::ComboEdge(game::Opt().pad_panel, both))
+                    game::Opt().panel_toggle = true;
             }
             // the panel's sensitivity covers both sticks, and its camera inverts cover
             // the camera stick - so every camera source obeys the same two switches

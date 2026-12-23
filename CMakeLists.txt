@@ -76,6 +76,13 @@ if(PORT_VARIANT_B)
     add_compile_definitions(PORT_VARIANT_B)
     set(BUILD_VERSION "beta-1.181-b")
 endif()
+# the side-by-side tester beta (-PportVariantBeta): own .beta
+# package, same shared ISO folder, Pony skin by default
+# (src/common/options.h). The log stamp says beta.
+if(PORT_VARIANT_BETA)
+    add_compile_definitions(PORT_VARIANT_BETA)
+    set(BUILD_VERSION "${BUILD_VERSION}-beta")
+endif()
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/build_info.h CONTENT "#define BUILD_COMMIT \"${BUILD_COMMIT}\"\n#define BUILD_VERSION \"${BUILD_VERSION}\"\n")
 message(STATUS "SpeedKings: ${GAME_PARTITIONS} recomp partitions, xbe sha1 ${xbe_sha1}, commit ${BUILD_COMMIT}")
 

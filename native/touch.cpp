@@ -22,6 +22,7 @@
 #include "common/panel_gestures.h"
 #include "common/options.h"
 #include "common/pad_panel_logic.h"
+#include "common/skin_logic.h"
 #include "common/steer_logic.h"
 #include "common/loading.h"
 #include "common/auto_gas.h"
@@ -55,7 +56,7 @@ struct Btn {
 
 // Layout grid (x of width, y/r of height), gameplay-first: GAS is the
 // biggest button, tucked into the bottom-right corner where the right
-// thumb naturally rests, REM big beside it; SERANG/SLIDE/REBAH/BOOST
+// thumb naturally rests, REM big beside it; SERANG/SKID/SLIDE/BOOST
 // form an arc above GAS that a second finger reaches while the thumb
 // holds GAS. Steer is big on the left thumb, lean/D-pad above it,
 // KAMERA/TRIK small in the top corners, PAUSE bottom centre. Nothing
@@ -69,8 +70,8 @@ Btn kBtns[] = {
     {"GAS",     "A",   0x52B043, kIconGas, 1.60f, -1, 0, 0},
     {"REM",     "X",   0x2E7CD6, kIconBrake, 1.50f, -1, 2, 0},
     {"SERANG",  "B",   0xE03C31, kIconAttack, 1.60f, -1, 1, 0},
-    {"SLIDE",   "RT",  0x9E9E9E, kIconSlide, 1.70f, -1, 7, 0},
-    {"REBAH",   "Y",   0xF2C500, kIconPowerdown, 1.70f, -1, 3, 0},
+    {"SKID",    "RT",  0x9E9E9E, kIconSlide, 1.70f, -1, 7, 0},
+    {"SLIDE",   "Y",   0xF2C500, kIconPowerdown, 1.70f, -1, 3, 0},
     {"BOOST",   "WH",  0xF5F5F5, kIconBoost, 1.70f, -1, 5, 0},
     {"TRIK",    "LT",  0x9E9E9E, kIconTrick, 1.75f, -1, 6, 0},
     {"CONDONG", "^",   0x9E9E9E, kIconLeanF, 1.65f, 0, -1, 0},
@@ -287,7 +288,7 @@ bool CornerOwns(int i, float nx, float ny) {
 }
 
 // The arc and D-pad buttons sit far apart in height units once the
-// x axis is stretched by the aspect (SLIDE-REBAH centres are 0.26H
+// x axis is stretched by the aspect (SKID-SLIDE centres are 0.26H
 // apart on a 19.5:9 phone, hit radii summed 0.17H), so even generous
 // hit circles left dead gaps between them: a tap there landed on no
 // button, went to the UI, and a quick tap was simply lost. A fresh
@@ -728,6 +729,22 @@ void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float r, ImU32 col, float op 
     }
 }
 
+// Pony skin sprite for a spot, pressed variant when held; 0 when
+// the skin is off or the sprite is missing (drawn button stands)
+uint64_t PonyImage(int spot, bool down) {
+    if (!game::skin::Pony(game::Opt().touch_skin)) return 0;
+    if (down) {
+        char key[64];
+        std::snprintf(key, sizeof(key), "%s_tekan", game::skin::kPonyKey[spot]);
+        if (uint64_t img = ui::UiImage(key)) return img;
+    }
+    return ui::UiImage(game::skin::kPonyKey[spot]);
+}
+
+ImU32 AccentCol(game::skin::Rgb c, int alpha) {
+    return IM_COL32(c.r, c.g, c.b, alpha);
+}
+
 void Draw() {
     if (!Active()) return;
     {  // loading squares (own animation, guest draws only the bg quad)
@@ -790,6 +807,8 @@ void Draw() {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     uint32_t mask = DownMask();
     const bool editing = controls::LayoutEdit();
+    const bool pony = game::skin::Pony(game::Opt().touch_skin);
+    const game::skin::Accent accent = game::skin::AccentFor(game::Opt().touch_skin);
     for (int i = 0; i < kCount; i++) {
         const Btn& b = kBtns[i];
         if (!editing && SteerMode() != game::steer::kButtons && b.steer) continue;
@@ -801,11 +820,43 @@ void Draw() {
         float op = SpotOf(i).o;
         if (editing) op = std::max(op, 0.35f);
         auto A = [op](int a) { return int(a * op); };
+        if (uint64_t img = PonyImage(i, down)) {
+            // contributor outline artwork over a thin dark backing
+            // so it stays readable on bright scenery; same centre,
+            // radius, label and chip as the drawn button
+            dl->AddCircleFilled(c, r, IM_COL32(10, 10, 14, A(down ? 170 : 120)), 40);
+            dl->AddImage(ImTextureID(img), ImVec2(c.x - r, c.y - r),
+                         ImVec2(c.x + r, c.y + r), ImVec2(0, 0), ImVec2(1, 1),
+                         IM_COL32(255, 255, 255, A(255)));
+            if (editing && i == controls::LayoutSelected())
+                dl->AddCircle(c, r + 6, AccentCol(accent.selection, 255), 40, 3.5f);
+            // PAUSE artwork already carries its text; KAMERA is icon-only
+            const char* label = (i == 14) ? "" :
+                (i == kGas && g_auto_gas.load(std::memory_order_relaxed)) ? "AUTO" : b.label;
+            if (label[0]) {
+                ImVec2 ts = ImGui::CalcTextSize(label);
+                float scale = std::min(1.0f, (r * 1.7f) / ts.x);
+                dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * scale,
+                            ImVec2(c.x - ts.x * scale * 0.5f, c.y + r * 0.62f),
+                            IM_COL32(255, 255, 255, A(240)), label);
+            }
+            if (b.xbox[0] && i != 14) {
+                ImVec2 ts = ImGui::CalcTextSize(b.xbox);
+                float scale = 0.72f, pw = ts.x * scale + 10, ph = ts.y * scale + 4;
+                ImVec2 p0(c.x - pw * 0.5f, c.y - r - ph * 0.35f);
+                ImU32 chip = IM_COL32((b.chip >> 16) & 255, (b.chip >> 8) & 255,
+                                      b.chip & 255, A(235));
+                dl->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), chip, ph * 0.5f);
+                dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * scale,
+                            ImVec2(p0.x + 5, p0.y + 2), IM_COL32(10, 10, 10, A(255)), b.xbox);
+            }
+            continue;
+        }
         // SK style: near-black glass, red ring, brighter + filled pressed
-        dl->AddCircleFilled(c, r, down ? IM_COL32(160, 18, 22, A(200)) : IM_COL32(12, 12, 16, A(120)), 40);
-        dl->AddCircle(c, r, down ? IM_COL32(255, 90, 90, A(255)) : IM_COL32(227, 30, 36, A(190)), 40, 2.5f);
+        dl->AddCircleFilled(c, r, down ? AccentCol(accent.fill, A(200)) : IM_COL32(12, 12, 16, A(120)), 40);
+        dl->AddCircle(c, r, down ? AccentCol(accent.bright, A(255)) : AccentCol(accent.ring, A(190)), 40, 2.5f);
         if (editing && i == controls::LayoutSelected())
-            dl->AddCircle(c, r + 6, IM_COL32(255, 255, 255, 255), 40, 3.5f);
+            dl->AddCircle(c, r + 6, AccentCol(accent.selection, 255), 40, 3.5f);
         float icon_r = b.label[0] ? r * 0.52f : r * 0.8f;
         ImVec2 ic(c.x, c.y - (b.label[0] ? r * 0.22f : 0));
         DrawIcon(dl, b.icon, ic, icon_r, IM_COL32(255, 255, 255, A(240)), op);
@@ -843,25 +894,35 @@ void Draw() {
         dl->AddLine(line_a, line_b, IM_COL32(255, 255, 255, 70), 3.0f);
         ImVec2 tip(line_a.x, line_a.y + (line_b.y - line_a.y) * prog);
         if (prog > 0.01f)
-            dl->AddLine(line_a, tip, IM_COL32(255, 90, 90, 255), 5.0f);
+            dl->AddLine(line_a, tip, AccentCol(accent.bright, 255), 5.0f);
         dl->AddCircleFilled(tip, 7.0f, IM_COL32(255, 255, 255, 255));
-        dl->AddCircle(tip, 7.0f, IM_COL32(227, 30, 36, 255), 0, 2.5f);
+        dl->AddCircle(tip, 7.0f, AccentCol(accent.ring, 255), 0, 2.5f);
         bool lit = prog >= 0.75f;
         float pulse = lit ? 0.5f + 0.5f * std::sin(float(SDL_GetTicks()) / 90.0f) : 0.0f;
         if (lit)
             dl->AddCircle(ic, ir + 6.0f + 4.0f * pulse,
-                          IM_COL32(255, 90, 90, int(120 + 100 * pulse)), 40, 3.5f);
+                          AccentCol(accent.bright, int(120 + 100 * pulse)), 40, 3.5f);
         dl->AddCircleFilled(ic, ir,
-                            lit ? IM_COL32(160, 18, 22, 235) : IM_COL32(12, 12, 16, 170), 40);
+                            lit ? AccentCol(accent.fill, 235) : IM_COL32(12, 12, 16, 170), 40);
         dl->AddCircle(ic, ir, lit ? IM_COL32(255, 255, 255, 255)
-                                  : IM_COL32(227, 30, 36, 230), 40, 2.5f);
-        DrawIcon(dl, kIconGas, ImVec2(ic.x, ic.y - ir * 0.22f), ir * 0.52f,
-                 IM_COL32(255, 255, 255, 245));
+                                  : AccentCol(accent.ring, 230), 40, 2.5f);
+        // AUTO follows the GAS artwork: the Pony grip sprite when
+        // that skin is on (pressed variant once lit), else the
+        // drawn gauge icon (Connor 2026-12-23)
+        if (uint64_t img = PonyImage(kGas, lit)) {
+            dl->AddImage(ImTextureID(img), ImVec2(ic.x - ir, ic.y - ir),
+                         ImVec2(ic.x + ir, ic.y + ir), ImVec2(0, 0),
+                         ImVec2(1, 1), IM_COL32(255, 255, 255, 255));
+        } else {
+            DrawIcon(dl, kIconGas, ImVec2(ic.x, ic.y - ir * 0.22f),
+                     ir * 0.52f, IM_COL32(255, 255, 255, 245));
+        }
         const char* s = "AUTO";
         ImVec2 ts = ImGui::CalcTextSize(s);
         float scale = std::min(1.0f, (ir * 1.7f) / ts.x);
         dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * scale,
-                    ImVec2(ic.x - ts.x * scale * 0.5f, ic.y + ir * 0.38f),
+                    ImVec2(ic.x - ts.x * scale * 0.5f,
+                           ic.y + ir * (pony ? 0.62f : 0.38f)),
                     IM_COL32(255, 255, 255, 245), s);
     }
     if (editing || SteerMode() == game::steer::kAnalog) {
@@ -870,17 +931,28 @@ void Draw() {
         float v = g_analog_value.load(std::memory_order_relaxed);
         float vy = g_analog_y.load(std::memory_order_relaxed);
         int oa = int(255 * SpotOf(controls::kSpotAnalog).o);
-        dl->AddCircleFilled(c, r, IM_COL32(12, 12, 16, oa * 120 / 255), 48);
-        dl->AddCircle(c, r, IM_COL32(227, 30, 36, oa * 190 / 255), 48, 2.5f);
+        if (uint64_t base = PonyImage(controls::kSpotAnalog, false))
+            dl->AddImage(ImTextureID(base), ImVec2(c.x - r, c.y - r),
+                         ImVec2(c.x + r, c.y + r), ImVec2(0, 0), ImVec2(1, 1),
+                         IM_COL32(255, 255, 255, oa));
+        else
+            dl->AddCircleFilled(c, r, IM_COL32(12, 12, 16, oa * 120 / 255), 48);
+        dl->AddCircle(c, r, AccentCol(accent.ring, oa * 190 / 255), 48, 2.5f);
         if (editing && controls::LayoutSelected() == controls::kSpotAnalog)
-            dl->AddCircle(c, r + 6, IM_COL32(255, 255, 255, 255), 48, 3.5f);
+            dl->AddCircle(c, r + 6, AccentCol(accent.selection, 255), 48, 3.5f);
         dl->AddLine(ImVec2(c.x - r * 0.8f, c.y), ImVec2(c.x + r * 0.8f, c.y),
-                    IM_COL32(255, 255, 255, 90), 2.0f);
+                    AccentCol(accent.cross, pony ? 170 : 90), 2.0f);
         dl->AddLine(ImVec2(c.x, c.y - r * 0.8f), ImVec2(c.x, c.y + r * 0.8f),
-                    IM_COL32(255, 255, 255, 90), 2.0f);
+                    AccentCol(accent.cross, pony ? 170 : 90), 2.0f);
         ImVec2 knob(c.x + v * r * 0.8f, c.y + vy * r * 0.8f);
-        dl->AddCircleFilled(knob, r * 0.38f, IM_COL32(160, 18, 22, 220), 40);
-        dl->AddCircle(knob, r * 0.38f, IM_COL32(255, 90, 90, 255), 40, 2.5f);
+        if (game::skin::Pony(game::Opt().touch_skin) && ui::UiImage("analog-knob")) {
+            float kr = r * 0.38f;
+            dl->AddImage(ImTextureID(ui::UiImage("analog-knob")),
+                         ImVec2(knob.x - kr, knob.y - kr), ImVec2(knob.x + kr, knob.y + kr),
+                         ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, oa));
+        } else
+            dl->AddCircleFilled(knob, r * 0.38f, AccentCol(accent.fill, 220), 40);
+        dl->AddCircle(knob, r * 0.38f, AccentCol(accent.bright, 255), 40, 2.5f);
         const char* s = "ANALOG";
         ImVec2 ts = ImGui::CalcTextSize(s);
         dl->AddText(ImVec2(c.x - ts.x * 0.5f, c.y + r + 4),
@@ -895,15 +967,23 @@ void Draw() {
         if (editing && controls::LayoutSelected() == controls::kSpotGyro)
             dl->AddRect(ImVec2(p0.x - 6, p0.y - 6),
                         ImVec2(p0.x + bw + 6, p0.y + bh + 6),
-                        IM_COL32(255, 255, 255, 255), bh * 0.5f, 0, 3.5f);
+                        AccentCol(accent.selection, 255), bh * 0.5f, 0, 3.5f);
         float v = g_gyro_value.load(std::memory_order_relaxed);
+        if (uint64_t bar = PonyImage(controls::kSpotGyro, false))
+            dl->AddImage(ImTextureID(bar), ImVec2(p0.x, gc.y - bw * 0.125f),
+                         ImVec2(p0.x + bw, gc.y + bw * 0.125f), ImVec2(0, 0), ImVec2(1, 1),
+                         IM_COL32(255, 255, 255, 255));
         dl->AddRectFilled(p0, ImVec2(p0.x + bw, p0.y + bh),
                           IM_COL32(12, 12, 16, 160), bh * 0.5f);
         dl->AddRect(p0, ImVec2(p0.x + bw, p0.y + bh),
-                    IM_COL32(227, 30, 36, 200), bh * 0.5f, 0, 2.0f);
+                    AccentCol(accent.ring, 200), bh * 0.5f, 0, 2.0f);
         float mx = p0.x + bw * (0.5f + v * 0.46f);
         dl->AddCircleFilled(ImVec2(mx, p0.y + bh * 0.5f), bh * 0.42f,
-                            IM_COL32(255, 255, 255, 255));
+                            pony ? AccentCol(accent.fill, 255)
+                                 : IM_COL32(255, 255, 255, 255));
+        if (pony)
+            dl->AddCircle(ImVec2(mx, p0.y + bh * 0.5f), bh * 0.42f,
+                          AccentCol(accent.bright, 255), 0, 2.0f);
         const char* s = "GYRO";
         ImVec2 ts = ImGui::CalcTextSize(s);
         dl->AddText(ImVec2(p0.x + (bw - ts.x) * 0.5f, p0.y - ts.y - 2),

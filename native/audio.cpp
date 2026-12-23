@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "audio/audio.h"
+#include "common/pause_logic.h"
+#include "common/ui_tick.h"
 #include "core/log.h"
 
 namespace audio {
@@ -21,14 +23,27 @@ constexpr uint32_t kBlock = kRate / 200;  // frames the mixer renders a call: 5 
 struct Pump {
     std::function<void(float*, uint32_t)> render;
     std::vector<float> mix = std::vector<float>(kBlock * 2);
+    float gain = 1.0f;  // pause fade (0.1.78)
 };
 
 void SDLCALL Feed(void* user, SDL_AudioStream* stream, int additional, int) {
     auto& p = *static_cast<Pump*>(user);
     int frames = additional / int(2 * sizeof(float));  // stereo float frames SDL still wants
+    // While the panel/editor pauses the game, fade out and then
+    // stop rendering: mixer positions (music stream, engine loop)
+    // freeze instead of playing on behind the panel, and resume
+    // fades back in where they left off.
+    const bool paused = game::UiActive();
     while (frames > 0) {
         uint32_t block = std::min(uint32_t(frames), kBlock);
-        p.render(p.mix.data(), block);
+        p.gain = game::pause::AudioGainStep(p.gain, paused, block, kRate);
+        if (paused && p.gain <= 0.0f) {
+            std::fill(p.mix.begin(), p.mix.begin() + block * 2, 0.0f);
+        } else {
+            p.render(p.mix.data(), block);
+            if (p.gain < 1.0f)
+                for (uint32_t i = 0; i < block * 2; i++) p.mix[i] *= p.gain;
+        }
         SDL_PutAudioStreamData(stream, p.mix.data(), int(block * 2 * sizeof(float)));
         frames -= int(block);
     }
