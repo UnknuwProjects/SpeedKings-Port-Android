@@ -3,13 +3,13 @@
 # Speed Kings — Android
 
 Unofficial Android port of **Speed Kings** (original Xbox, USA, 2003),
-statically recompiled to ARM64. Latest release: **1.0.3**.
+statically recompiled to ARM64. Latest release: **1.0.4**.
 
 > [!NOTE]
 > No game data is included. You bring your own legally acquired
 > Speed Kings (USA) Xbox ISO; the port reads it from your phone storage.
 
-[![Download](https://img.shields.io/badge/Download-1.0.3_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
+[![Download](https://img.shields.io/badge/Download-1.0.4_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 ## ✨ Features
 
@@ -46,8 +46,10 @@ statically recompiled to ARM64. Latest release: **1.0.3**.
 
 - Android 10 or newer, 64-bit ARM (arm64-v8a)
 - Vulkan 1.1 GPU
-- Your own Speed Kings (USA) Xbox ISO, plus free storage for the copy
-  the launcher makes (about 640 MB)
+- Your own Speed Kings (USA) Xbox ISO on internal storage, a microSD
+  card or USB OTG storage. An ISO picked from external storage is
+  played in place, with no copy made; internal picks are copied once
+  into the `SpeedKings` folder (about 640 MB)
 
 Tested on a Redmi Note 12 Pro 5G (Mali-G68). On older or hotter phones
 (for example Poco F1) use the **Kentang** preset.
@@ -88,8 +90,10 @@ with your model and log from `SpeedKings/logs/` and it can be added here.
    and install it.
 2. Open the app and allow file access when asked.
 3. Tap **Pilih ISO / Pick ISO** and choose your Speed Kings (USA) ISO.
-   It is copied once into the `SpeedKings` folder on your phone storage
-   and read from there.
+   From a microSD card or USB OTG storage it is played directly in
+   place; from internal storage it is copied once into the
+   `SpeedKings` folder. Saves, settings and logs always stay on
+   internal storage.
 4. Tap **MAIN / Play**. The gear icon opens the settings panel.
 
 Logs for bug reports land in `SpeedKings/logs/`.

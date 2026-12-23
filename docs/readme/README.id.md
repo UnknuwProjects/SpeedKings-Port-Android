@@ -3,13 +3,13 @@
 # Speed Kings — Android
 
 Port Android tidak resmi **Speed Kings** (Xbox original, USA, 2003),
-di-recompile statis ke ARM64. Rilis terbaru: **1.0.3**.
+di-recompile statis ke ARM64. Rilis terbaru: **1.0.4**.
 
 > [!NOTE]
 > Data game tidak disertakan. Siapkan ISO Speed Kings (USA) Xbox
 > milikmu sendiri; port ini membacanya dari penyimpanan HP-mu.
 
-[![Download](https://img.shields.io/badge/Download-1.0.3_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](../../README.md#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](../../README.md#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](../../LICENSE)
+[![Download](https://img.shields.io/badge/Download-1.0.4_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](../../README.md#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](../../README.md#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](../../LICENSE)
 
 ## ✨ Fitur
 
@@ -44,8 +44,10 @@ di-recompile statis ke ARM64. Rilis terbaru: **1.0.3**.
 
 - Android 10 atau lebih baru, ARM 64-bit (arm64-v8a)
 - GPU Vulkan 1.1
-- ISO Speed Kings (USA) Xbox milikmu sendiri, plus ruang kosong untuk
-  salinan yang dibuat launcher (sekitar 640 MB)
+- ISO Speed Kings (USA) Xbox milikmu sendiri di penyimpanan internal,
+  microSD, atau USB OTG. ISO yang dipilih dari penyimpanan luar
+  dimainkan langsung di tempatnya tanpa disalin; pilihan dari internal
+  disalin sekali ke folder `SpeedKings` (sekitar 640 MB)
 
 Teruji di Redmi Note 12 Pro 5G (Mali-G68). HP lama atau yang cepat
 panas (misalnya Poco F1) pakai preset **Kentang**.
@@ -86,9 +88,10 @@ di sini.
    [Releases](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest)
    lalu pasang.
 2. Buka aplikasinya dan izinkan akses file saat diminta.
-3. Tap **Pilih ISO** dan pilih ISO Speed Kings (USA) milikmu. File
-   disalin sekali ke folder `SpeedKings` di penyimpanan HP dan dibaca
-   dari sana.
+3. Tap **Pilih ISO** dan pilih ISO Speed Kings (USA) milikmu. Dari
+   microSD atau USB OTG file dimainkan langsung di tempatnya; dari
+   penyimpanan internal file disalin sekali ke folder `SpeedKings`.
+   Save, pengaturan, dan log selalu tetap di penyimpanan internal.
 4. Tap **MAIN**. Ikon roda gigi membuka panel pengaturan.
 
 Log untuk laporan bug ada di `SpeedKings/logs/`.

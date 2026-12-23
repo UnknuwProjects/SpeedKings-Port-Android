@@ -55,8 +55,11 @@ import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 
-// Pre-game launcher: pick the player's own Speed Kings (USA) ISO once, it is
-// copied into the SpeedKings folder; MAIN starts the game. Indonesian first,
+// Pre-game launcher: pick the player's own Speed Kings (USA) ISO once.
+// Internal picks are copied into the SpeedKings folder; a pick on a
+// removable volume (microSD / OTG) whose path resolves is played in
+// place, remembered in selected-iso.txt, and wins over an older
+// internal copy. MAIN starts the game. Indonesian first,
 // English from the language pill (bottom right).
 //
 // Layout (approved preview 0.1.57): the sunset and cover photos crossfade
@@ -74,6 +77,11 @@ public class LauncherActivity extends Activity {
 
     private static final String SHARED = "/storage/emulated/0/SpeedKings";
     private static final String ISO_NAME = "Speed Kings (USA).iso";
+    // The exact external ISO the player picked (one absolute path).
+    // The native side reads the same file before its folder scan, so
+    // launcher and game always agree which ISO boots. Saves, logs and
+    // settings stay internal whatever this points at.
+    private static final String SELECTED_ISO = "selected-iso.txt";
     private static final int REQ_ISO = 43;
 
     // Public repo whose GitHub Releases carry the update APKs. The repo is
@@ -542,22 +550,84 @@ public class LauncherActivity extends Activity {
 
     private void refreshStatus() {
         if (statusPill == null || copying) return;
-        File ready = readyIso();
+        File chosen = chosenIso();
+        java.util.List<File> candidates = IsoLocations.orderedCandidates(
+                chosen, IsoLocations.scanCandidates(
+                        new File("/storage"), new File(SHARED)));
+        File ready = IsoLocations.choose(candidates,
+                f -> validateIso(f) == IsoValidator.Result.OK);
         isoReady = ready != null;
         updatePlayButton();
         if (ready != null) {
-            setStatus(L("ISO ready \u2022 SpeedKings folder \u2022 " + mb(ready.length()),
-                        "ISO siap \u2022 folder SpeedKings \u2022 " + mb(ready.length())), 0);
+            boolean external = IsoLocations.isExternalPath(
+                    ready.getAbsolutePath());
+            // A remembered external ISO that is gone (card pulled)
+            // falls back to whatever valid ISO remains; say so instead
+            // of silently booting a different copy than the player set.
+            boolean chosenGone = chosen != null && !chosen.isFile()
+                    && !ready.equals(chosen);
+            String where = external
+                    ? L("external storage", "penyimpanan luar")
+                    : L("internal", "internal");
+            String note = chosenGone
+                    ? L(" \u2022 external removed", " \u2022 luar lepas") : "";
+            setStatus(L("ISO ready \u2022 " + where + " \u2022 "
+                            + mb(ready.length()) + note,
+                        "ISO siap \u2022 " + where + " \u2022 "
+                            + mb(ready.length()) + note), 0);
             return;
         }
-        File[] files = isoFiles();
-        if (files.length > 0) {
+        for (File f : candidates) {
+            if (!f.isFile()) continue;
             // an .iso is there but the native side would reject it: say
             // exactly why here instead of booting to a black screen (#1)
-            setStatus(isoProblem(validateIso(files[0])), 1);
+            setStatus(isoProblem(validateIso(f)), 1);
+            return;
+        }
+        if (chosen != null) {
+            setStatus(L("External ISO not found \u2022 tap PICK ISO",
+                        "ISO luar tidak ditemukan \u2022 ketuk PILIH ISO"), 1);
         } else {
             setStatus(L("No ISO yet \u2022 tap PICK ISO",
                         "Belum ada ISO \u2022 ketuk PILIH ISO"), 1);
+        }
+    }
+
+    // The remembered external pick, or null. Read fresh every refresh
+    // so pulling the card is noticed on the next onResume.
+    private File chosenIso() {
+        try {
+            File f = new File(SHARED, SELECTED_ISO);
+            if (!f.isFile()) return null;
+            String path = new String(Files.readAllBytes(f.toPath()),
+                    StandardCharsets.UTF_8).trim();
+            int nl = path.indexOf('\n');
+            if (nl >= 0) path = path.substring(0, nl).trim();
+            return IsoLocations.isSafeStoragePath(path)
+                    ? new File(path) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // Remember (or clear, with null) the external pick. Written via a
+    // .part rename so a crash mid-write cannot leave a half path the
+    // native side would chase. Only called after the new ISO has
+    // validated, so an invalid pick never replaces the old choice.
+    private boolean saveChosenIso(String path) {
+        try {
+            File dir = new File(SHARED);
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            File dest = new File(dir, SELECTED_ISO);
+            if (path == null) return !dest.exists() || dest.delete();
+            File part = new File(dir, SELECTED_ISO + ".part");
+            Files.write(part.toPath(),
+                    (path + "\n").getBytes(StandardCharsets.UTF_8));
+            Files.move(part.toPath(), dest.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -1000,18 +1070,8 @@ public class LauncherActivity extends Activity {
     }
 
     // As strict as the native side: XDVDFS volume, root default.xbe, and
-    // its SHA-1 must be the supported USA release (see IsoValidator).
-    private File[] isoFiles() {
-        File[] files = new File(SHARED).listFiles(
-                (d, name) -> name.toLowerCase(Locale.US).endsWith(".iso"));
-        return files != null ? files : new File[0];
-    }
-
-    private File readyIso() {
-        for (File f : isoFiles())
-            if (validateIso(f) == IsoValidator.Result.OK) return f;
-        return null;
-    }
+    // its SHA-1 must be the supported USA release (see IsoValidator);
+    // IsoLocations orders internal, removable-volume and chosen files.
 
     private static String mb(long bytes) {
         return String.format(Locale.US, "%.0f MB", bytes / 1048576.0);
@@ -1030,19 +1090,22 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    // The picked document's real path when it is a plain file on the
-    // internal storage, else null. Used to spot picking the destination
-    // ISO itself, which must never be copied onto itself.
+    // The picked document's real path when it resolves to a plain
+    // file under /storage: internal ("primary:..."), a removable
+    // volume ("1234-ABCD:..." microSD / OTG), or a provider's
+    // "raw:/storage/..." id. Null when it cannot be resolved safely;
+    // those picks fall back to copying through the Uri.
     private String pickedPath(Uri uri) {
         try {
-            if ("file".equals(uri.getScheme())) return uri.getPath();
-            String docId = DocumentsContract.getDocumentId(uri);
-            if (docId != null && docId.startsWith("primary:"))
-                return "/storage/emulated/0/" + docId.substring("primary:".length());
+            if ("file".equals(uri.getScheme())) {
+                String path = uri.getPath();
+                return IsoLocations.isSafeStoragePath(path) ? path : null;
+            }
+            return IsoLocations.resolveDocumentPath(
+                    DocumentsContract.getDocumentId(uri));
         } catch (Exception e) {
-            // not a document uri we can resolve; the .part copy is safe anyway
+            return null;
         }
-        return null;
     }
 
     private long pickedSize(Uri uri) {
@@ -1073,16 +1136,19 @@ public class LauncherActivity extends Activity {
         Uri uri = data.getData();
         File dir = new File(SHARED);
         File dest = new File(dir, ISO_NAME);
+        String path = pickedPath(uri);
 
         // Picked the ISO already in the SpeedKings folder: it is the
         // destination, so there is nothing to copy - just validate it.
-        String path = pickedPath(uri);
+        // A valid pick here also clears any remembered external ISO,
+        // so what the player just chose is what boots.
         if (path != null) {
             try {
                 if (new File(path).getCanonicalPath()
                         .equals(dest.getCanonicalPath())) {
                     IsoValidator.Result r = validateIso(dest);
                     if (r == IsoValidator.Result.OK) {
+                        saveChosenIso(null);
                         toast(L("That ISO is already in place - tap PLAY",
                                 "ISO itu sudah di tempatnya - ketuk MAIN"));
                     } else {
@@ -1092,10 +1158,58 @@ public class LauncherActivity extends Activity {
                     return;
                 }
             } catch (Exception e) {
-                // fall through to the .part copy, which cannot truncate dest
+                // fall through: external check / .part copy below
             }
         }
 
+        // A pick on a removable volume that resolves to a real file
+        // is played in place - no 637 MB copy into internal storage.
+        // It is validated first and only then remembered, so a bad
+        // pick never replaces the previous choice. If the resolved
+        // path turns out unreadable, fall back to the copy flow and
+        // say so.
+        if (path != null && IsoLocations.isExternalPath(path)) {
+            File external = new File(path);
+            if (external.isFile() && external.canRead()) {
+                setCopying(true);
+                setStatus(L("Checking external ISO...",
+                            "Memeriksa ISO penyimpanan luar..."), 2);
+                new Thread(() -> {
+                    IsoValidator.Result r = validateIso(external);
+                    runOnUiThread(() -> {
+                        setCopying(false);
+                        if (r == IsoValidator.Result.OK
+                                && saveChosenIso(path)) {
+                            toast(L("External ISO used directly - tap PLAY",
+                                    "ISO penyimpanan luar dipakai langsung - ketuk MAIN"));
+                        } else if (r == IsoValidator.Result.OK) {
+                            toast(L("Could not remember the external ISO - allow all-files access",
+                                    "ISO luar gagal diingat - izinkan akses semua file"));
+                        } else {
+                            toast(isoProblem(r));
+                        }
+                        refreshStatus();
+                    });
+                }).start();
+                return;
+            }
+            toast(L("External path not readable directly - copying to internal",
+                    "Path luar tidak terbaca langsung - menyalin ke internal"));
+        } else if (path == null) {
+            // Provider gave no resolvable path (some OTG/cloud
+            // providers): the copy flow below is the honest fallback.
+            toast(L("Location cannot be played in place - copying to internal",
+                    "Lokasi tidak bisa dimainkan langsung - menyalin ke internal"));
+        }
+
+        startCopy(uri, dir, dest);
+    }
+
+    // Copy a picked ISO into the internal SpeedKings folder via a
+    // .part file, replacing the destination only after the whole
+    // copy validates. A successful copy clears any remembered
+    // external ISO: the copy the player just made is what boots.
+    private void startCopy(Uri uri, File dir, File dest) {
         setCopying(true);
         setStatus(L("Copying ISO...", "Menyalin ISO..."), 2);
         new Thread(() -> {
@@ -1146,6 +1260,7 @@ public class LauncherActivity extends Activity {
                 // whole copy validated: only now replace the destination
                 Files.move(part.toPath(), dest.toPath(),
                         StandardCopyOption.REPLACE_EXISTING);
+                saveChosenIso(null);
                 final long size = dest.length();
                 runOnUiThread(() -> {
                     setCopying(false);
