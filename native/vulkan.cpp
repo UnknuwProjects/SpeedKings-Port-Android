@@ -36,6 +36,7 @@
 #include "common/fullscreen_quad.h"
 #include "common/gpu_info.h"
 #include "common/bark_logic.h"
+#include "common/frame_pacing.h"
 #include "common/orange157.h"
 #include "common/skin_logic.h"
 #include "common/tex_identity.h"
@@ -50,6 +51,9 @@
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "vk_shader.h"
+#ifdef __ANDROID__
+#include <swappy/swappyVk.h>
+#endif
 
 namespace gpu {
 
@@ -1523,7 +1527,7 @@ bool HasStencil(VkFormat f) {
 
 class VulkanBackend final : public Backend {
 public:
-    ~VulkanBackend() override = default;
+    ~VulkanBackend() override;
     bool Init(uint32_t width, uint32_t height) override;
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
@@ -1585,6 +1589,11 @@ private:
     bool CreateDevice();
     bool CreateSwapchain();
     void DestroySwapchain();
+    // Frame pacing (Swappy): init for the current swapchain when the
+    // panel switch is on, plain present otherwise (frame_pacing.h)
+    bool EnsureSwappy();
+    void DestroySwappySwapchain();
+    void DestroySwappyDevice();
     bool CreateLayouts();
     bool CreateFrames();
     bool CreateFixedImages();
@@ -1727,6 +1736,13 @@ private:
     bool surface_lost_ = false;  // the driver said the window is gone: the surface is made again too
     uint32_t surface_failures_ = 0;  // presents in a row without a surface, for the log
     uint32_t present_index_ = 0;  // the image the frame's submit signals the present of
+    bool swappy_ready_ = false;   // SwappyVk init done for swappy_swap_
+    bool swappy_device_ = false;  // setQueueFamilyIndex told Swappy the queue
+    VkSwapchainKHR swappy_swap_ = VK_NULL_HANDLE;
+    VkSwapchainKHR swappy_failed_swap_ = VK_NULL_HANDLE;  // init failed: no retry until a new chain
+    uint64_t swappy_interval_ns_ = 0;
+    bool swappy_custom_logged_ = false;
+    std::vector<std::string> swappy_exts_;  // extension names Swappy asked to enable
 
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -1788,7 +1804,97 @@ std::atomic<float> g_gpu_load{-1};
 
 // ---- Init
 
+VulkanBackend::~VulkanBackend() { DestroySwappyDevice(); }
+
+void VulkanBackend::DestroySwappySwapchain() {
+#ifdef __ANDROID__
+    if (swappy_ready_ && dev_ != VK_NULL_HANDLE && swappy_swap_ != VK_NULL_HANDLE)
+        SwappyVk_destroySwapchain(dev_, swappy_swap_);
+#endif
+    swappy_ready_ = false;
+    swappy_swap_ = VK_NULL_HANDLE;
+    swappy_failed_swap_ = VK_NULL_HANDLE;
+    swappy_interval_ns_ = 0;
+}
+
+void VulkanBackend::DestroySwappyDevice() {
+    DestroySwappySwapchain();
+#ifdef __ANDROID__
+    if (swappy_device_ && dev_ != VK_NULL_HANDLE) SwappyVk_destroyDevice(dev_);
+#endif
+    swappy_device_ = false;
+}
+
+// Bring Swappy up for the current swapchain, or keep it in step with
+// the panel switch and FPS cap. True: present through Swappy. False:
+// the plain vkQueuePresentKHR, with the reason logged once per change.
+bool VulkanBackend::EnsureSwappy() {
+#ifndef __ANDROID__
+    return false;
+#else
+    if (!app::Get().frame_pacing) {
+        if (swappy_ready_) {
+            DestroySwappySwapchain();
+            LOGR("frame pacing: off in panel, plain present");
+        }
+        return false;
+    }
+    if (g_driver_custom) {
+        // Swappy presents through the system loader; a custom driver
+        // lives behind this file's dispatch table, so do not bypass it
+        if (!swappy_custom_logged_) {
+            swappy_custom_logged_ = true;
+            LOGR("frame pacing: custom GPU driver, plain present fallback");
+        }
+        return false;
+    }
+    if (!swap_ || dev_ == VK_NULL_HANDLE || queue_ == VK_NULL_HANDLE) return false;
+    const uint64_t interval = framepacing::IntervalNs(app::Get().fps_cap);
+    if (swappy_ready_ && swappy_swap_ == swap_) {
+        if (interval != swappy_interval_ns_) {
+            SwappyVk_setSwapIntervalNS(dev_, swap_, interval);
+            swappy_interval_ns_ = interval;
+            LOGR("frame pacing: Swappy interval %llu ns (fps_cap %u)",
+                 (unsigned long long)interval, app::Get().fps_cap);
+        }
+        return true;
+    }
+    if (swappy_failed_swap_ == swap_) return false;  // retry on the next chain
+    DestroySwappySwapchain();
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    SDL_PropertiesID props = SDL_GetWindowProperties(host::Window());
+    ANativeWindow* window = static_cast<ANativeWindow*>(
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    if (!env || !activity || !window) {
+        swappy_failed_swap_ = swap_;
+        LOGR("frame pacing: no Android window/activity yet, plain present fallback");
+        return false;
+    }
+    // fixed interval from the FPS cap: no auto swap/pipeline surprises
+    SwappyVk_setAutoSwapInterval(false);
+    SwappyVk_setAutoPipelineMode(false);
+    uint64_t refresh_ns = 0;
+    if (!SwappyVk_initAndGetRefreshCycleDuration(env, activity, pd_, dev_, swap_,
+                                                &refresh_ns)) {
+        swappy_failed_swap_ = swap_;
+        LOGR("frame pacing: Swappy init failed, plain present fallback");
+        return false;
+    }
+    SwappyVk_setWindow(dev_, swap_, window);
+    SwappyVk_setSwapIntervalNS(dev_, swap_, interval);
+    swappy_ready_ = true;
+    swappy_swap_ = swap_;
+    swappy_interval_ns_ = interval;
+    LOGR("frame pacing: Swappy active, refresh %llu ns, interval %llu ns (fps_cap %u)",
+         (unsigned long long)refresh_ns, (unsigned long long)interval,
+         app::Get().fps_cap);
+    return true;
+#endif
+}
+
 void VulkanBackend::TeardownPartial() {
+    DestroySwappyDevice();
     if (dev_ != VK_NULL_HANDLE) {
         vkDestroyDevice(dev_, nullptr);
         dev_ = VK_NULL_HANDLE;
@@ -1958,6 +2064,27 @@ bool VulkanBackend::PickDevice() {
                 want(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
                 want(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
             }
+#ifdef __ANDROID__
+            if (!g_driver_custom) {
+                // extensions Swappy benefits from (display timing):
+                // enabled whether the switch is on now or flipped later
+                uint32_t req = 0;
+                SwappyVk_determineDeviceExtensions(pd, en, ext.data(), &req, nullptr);
+                std::vector<char*> names(req, nullptr);
+                if (req) SwappyVk_determineDeviceExtensions(pd, en, ext.data(), &req, names.data());
+                swappy_exts_.clear();
+                swappy_exts_.reserve(req);
+                for (uint32_t i = 0; i < req; i++)
+                    if (names[i]) swappy_exts_.emplace_back(names[i]);
+                for (const std::string& name : swappy_exts_)
+                    if (std::none_of(dev_exts_.begin(), dev_exts_.end(),
+                                     [&](const char* e) { return name == e; }))
+                        dev_exts_.push_back(name.c_str());
+                if (!swappy_exts_.empty())
+                    LOGR("frame pacing: Swappy device extensions enabled (%zu)",
+                         swappy_exts_.size());
+            }
+#endif
             dynamic_ = dynamic;
             // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76): fences there
             timeline_ok_ = api >= VK_API_VERSION_1_2;
@@ -2018,6 +2145,12 @@ bool VulkanBackend::CreateDevice() {
         return false;
     }
     vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
+#ifdef __ANDROID__
+    if (!g_driver_custom) {
+        SwappyVk_setQueueFamilyIndex(dev_, queue_, qfam_);
+        swappy_device_ = true;
+    }
+#endif
     bool core13 = api_ >= VK_API_VERSION_1_3, core12 = api_ >= VK_API_VERSION_1_2;
     begin_rendering_ = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(
         g_gdpa(dev_, core13 ? "vkCmdBeginRendering" : "vkCmdBeginRenderingKHR"));
@@ -2142,6 +2275,7 @@ bool VulkanBackend::CreateSwapchain() {
         swap_done_.push_back(s);
     }
     swap_stale_ = false;
+    EnsureSwappy();
     LOGI("vulkan: swap chain %ux%u, %u images, %s", w, h, count, vsync_ ? "vsync" : "no vsync");
     return true;
 }
@@ -2150,6 +2284,7 @@ bool VulkanBackend::CreateSwapchain() {
 void VulkanBackend::DestroySwapchain() {
     if (!swap_) return;
     vkQueueWaitIdle(queue_);
+    DestroySwappySwapchain();
     for (VkImageView v : swap_views_) {
         DropFramebuffers(v);
         vkDestroyImageView(dev_, v, nullptr);
@@ -5018,7 +5153,23 @@ void VulkanBackend::PresentImpl(const Surface& front, bool overlay_tick) {
         pi.swapchainCount = 1;
         pi.pSwapchains = &swap_;
         pi.pImageIndices = &index;
+        const bool paced = framepacing::UseSwappy(app::Get().frame_pacing,
+                                                  g_driver_custom, EnsureSwappy(),
+                                                  swap_ != VK_NULL_HANDLE);
+#ifdef __ANDROID__
+        VkResult r = paced ? SwappyVk_queuePresent(queue_, &pi)
+                           : vkQueuePresentKHR(queue_, &pi);
+#else
         VkResult r = vkQueuePresentKHR(queue_, &pi);
+        (void)paced;
+#endif
+        if (paced && r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR &&
+            r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_ERROR_SURFACE_LOST_KHR) {
+            LOGR("frame pacing: Swappy present failed (%d), plain present from the next frame",
+                 int(r));
+            DestroySwappySwapchain();
+            swappy_failed_swap_ = swap_;
+        }
         if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
         if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
     }

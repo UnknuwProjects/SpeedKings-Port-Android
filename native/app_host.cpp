@@ -133,6 +133,7 @@ void Load() {
     if (!t["dyn_res"].value<bool>().has_value()) game::Opt().dyn_res = true;
     if (auto v = t["fps_cap"].value<int64_t>()) s.fps_cap = uint32_t(*v);
     if (auto v = t["vsync"].value<bool>()) s.vsync = *v;
+    if (auto v = t["frame_pacing"].value<bool>()) s.frame_pacing = *v;
     if (auto v = t["aniso"].value<int64_t>()) s.aniso = uint32_t(*v);
     if (auto v = t["join_ip"].value<std::string>()) s.join_ip = *v;
     if (auto v = t["relay_addr"].value<std::string>()) s.relay_addr = *v;
@@ -150,9 +151,10 @@ void Load() {
     // the values that change what a session draws, named once: a menu
     // that is black only on reopen (bloom off saved by the low-end
     // preset) is undiagnosable from a log that never prints them
-    LOGI("settings: bloom %d fog %d ultrawide %d aspect %u render %u%% dyn %d fps_cap %u", game::Opt().bloom ? 1 : 0,
-         game::Opt().fog ? 1 : 0, game::Opt().ultrawide ? 1 : 0, game::Opt().aspect_ratio, s.render_percent,
-         game::Opt().dyn_res ? 1 : 0, s.fps_cap);
+    LOGI("settings: bloom %d fog %d ultrawide %d aspect %u render %u%% dyn %d fps_cap %u frame_pacing %d",
+         game::Opt().bloom ? 1 : 0, game::Opt().fog ? 1 : 0, game::Opt().ultrawide ? 1 : 0,
+         game::Opt().aspect_ratio, s.render_percent, game::Opt().dyn_res ? 1 : 0, s.fps_cap,
+         s.frame_pacing ? 1 : 0);
     // one-time migrations (common/settings_migration.h), each step
     // gated on its own version: saved settings from before the 70%
     // default move to 70% + dynamic resolution once (migration 1),
@@ -228,6 +230,7 @@ void Save() {
     t.insert("render_percent", int64_t(s.render_percent));
     t.insert("fps_cap", int64_t(s.fps_cap));
     t.insert("vsync", s.vsync);
+    t.insert("frame_pacing", s.frame_pacing);
     t.insert("aniso", int64_t(s.aniso));
     t.insert("join_ip", s.join_ip);
     t.insert("relay_addr", s.relay_addr);

@@ -121,6 +121,10 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    buildFeatures {
+        prefab true
+    }
+
     packaging {
         resources {
             excludes += ["META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/DEPENDENCIES", "META-INF/versions/**"]
@@ -131,4 +135,5 @@ android {
 dependencies {
     implementation "androidx.core:core:1.13.0"
     implementation "androidx.annotation:annotation:1.8.1"
+    implementation "androidx.games:games-frame-pacing:2.1.2"
 }

@@ -3,13 +3,13 @@
 # Speed Kings — Android
 
 Port Android tidak resmi **Speed Kings** (Xbox original, USA, 2003),
-di-recompile statis ke ARM64. Rilis terbaru: **1.0.4**.
+di-recompile statis ke ARM64. Rilis terbaru: **1.0.5**.
 
 > [!NOTE]
 > Data game tidak disertakan. Siapkan ISO Speed Kings (USA) Xbox
 > milikmu sendiri; port ini membacanya dari penyimpanan HP-mu.
 
-[![Download](https://img.shields.io/badge/Download-1.0.4_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](../../README.md#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](../../README.md#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](../../LICENSE)
+[![Download](https://img.shields.io/badge/Download-1.0.5_APK-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://github.com/UnknuwProjects/SpeedKings-Port-Android/releases/latest) [![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](../../README.md#requirements) [![Vulkan](https://img.shields.io/badge/Vulkan-1.1-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](../../README.md#requirements) [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](../../LICENSE)
 
 ## ✨ Fitur
 
@@ -23,7 +23,7 @@ di-recompile statis ke ARM64. Rilis terbaru: **1.0.4**.
   Perubahan langsung berlaku, atau ditandai jelas kalau perlu mulai ulang
 - Preset grafis **Kentang** (50%), **Seimbang** (70%) dan
   **Maks** (100%), plus skala render manual, resolusi dinamis, bloom,
-  fog, VSync dan batas FPS
+  fog, VSync, batas FPS dan Frame Pacing
 - Meter FPS satu baris (FPS, rata-rata, ms, grafik, GPU, CPU, SoC,
   RAM, baterai) dengan saklar per item, dan watermark
   **Port by - UnknuwProjects** yang bisa menyatu dengan meter atau
@@ -148,6 +148,8 @@ SDL3 diambil otomatis. Soal recompiler-nya lihat `sdk/README.md`.
 - [XbSymbolDatabase](https://github.com/Cxbx-Reloaded/XbSymbolDatabase)
   (Cxbx-Reloaded) — identifikasi simbol
 - [SDL3](https://github.com/libsdl-org/SDL)
+- [Android Frame Pacing (Swappy)](https://developer.android.com/games/sdk/frame-pacing)
+  2.1.2 — Apache-2.0, lihat [docs/licenses/Apache-2.0.txt](../licenses/Apache-2.0.txt)
 
 Speed Kings adalah merek dagang pemiliknya masing-masing. Ini port
 penggemar tidak resmi dan tidak berafiliasi atau didukung oleh mereka.

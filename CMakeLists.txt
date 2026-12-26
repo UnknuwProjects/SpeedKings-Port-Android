@@ -172,7 +172,11 @@ set_source_files_properties(${GEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fsigned-char")
 target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang glslang-default-resource-limits)
 if(ANDROID)
-    target_link_libraries(main PRIVATE vulkan android log mediandk z)
+    # Frame pacing (Swappy, AGDK 2.1.2, Apache-2.0): prefab package
+    # from androidx.games:games-frame-pacing, static so no extra .so
+    find_package(games-frame-pacing REQUIRED CONFIG)
+    target_link_libraries(main PRIVATE vulkan android log mediandk z
+                          games-frame-pacing::swappy_static)
 else()
     find_package(Vulkan REQUIRED)
     find_package(Threads REQUIRED)

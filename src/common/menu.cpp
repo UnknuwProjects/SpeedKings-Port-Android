@@ -1109,6 +1109,8 @@ void MenuUi(double fps) {
     RowLine();
     changed |= ToggleRow("VSync", "##vsync", &app::Get().vsync,
                          L("Syncs to the screen, removes tearing. Restart to apply.", "Sinkron ke layar, gambar tidak sobek. Mulai ulang untuk menerapkan."));
+    changed |= ToggleRow("Frame Pacing", "##frame_pacing", &app::Get().frame_pacing,
+                         L("Paces frame presentation to the screen for steadier motion.", "Mengatur ritme tampil frame ke layar biar gerakan lebih rata."));
     changed |= ToggleRow(L("Dynamic resolution", "Resolusi dinamis"), "##dyn_res", &o.dyn_res,
                          L("Drops resolution briefly when FPS falls.", "Resolusi turun sesaat saat FPS turun."));
     changed |= ToggleRow("Bloom", "##bloom", &o.bloom,
